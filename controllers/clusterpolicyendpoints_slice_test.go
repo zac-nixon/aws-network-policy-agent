@@ -327,8 +327,7 @@ func TestClusterPolicySlices_Updates(t *testing.T) {
 }
 
 // Node-scoped cleanup: whether a departing pod's identifier keeps its eBPF state depends
-// on what else still claims it, and each combination reaches a different branch of
-// cleanupClusterPolicyPod.
+// on what else still claims it, and each combination programs it differently.
 
 func TestClusterPolicySlices_NodeScopedCleanup(t *testing.T) {
 	nginx := identifierOf("nginx-aaa")
@@ -1309,13 +1308,14 @@ func TestClusterPolicySlices_FailureIsolation(t *testing.T) {
 		fx.assertClusterPolicyRulesCleared(stuck)
 		fx.assertClusterPolicyRulesCleared(resident)
 
+		// The delete already took effect while it was in progress, so its completion has
+		// nothing left to program.
 		fx.deleteSlice("cnp-1-aaaaa")
 		fx.reset()
 		require.NoError(t, fx.reconcileDeleted("cnp-1-aaaaa"))
-		fx.assertClusterPolicyRulesCleared(stuck)
-		fx.assertClusterPolicyRulesCleared(resident)
-		_, tracked := fx.r.ClusterPolicyEndpointSelectorMap.Load(cpeRequest("cnp-1-aaaaa", "cnp-1"))
-		assert.False(t, tracked, "nothing is tracked for the deleted CPE")
+		assert.Empty(t, fx.bpf.ClusterPolicyIngressByIdentifier, "the completed delete changes nothing")
+		_, tracked := fx.r.clusterNetworkPolicyToLocalPodsMap.Load("cnp-1")
+		assert.False(t, tracked, "nothing is tracked for the deleted CNP")
 	})
 
 	t.Run("a CPE whose deletion is in progress is cleaned up once it is gone", func(t *testing.T) {
@@ -1330,12 +1330,14 @@ func TestClusterPolicySlices_FailureIsolation(t *testing.T) {
 		fx.bpf.UpdateClusterPolicyEbpfMapsErrFor = map[string]error{stuck: writeFailed}
 		require.ErrorIs(t, fx.reconcileDeleted("cnp-1-aaaaa"), writeFailed)
 
+		// resident was cleared by the failing pass; stuck is retried by the next one.
+		fx.assertClusterPolicyRulesCleared(resident)
 		fx.bpf.UpdateClusterPolicyEbpfMapsErrFor = nil
 		fx.deleteSlice("cnp-1-aaaaa")
 		fx.reset()
 		require.NoError(t, fx.reconcileDeleted("cnp-1-aaaaa"))
 		fx.assertClusterPolicyRulesCleared(stuck)
-		fx.assertClusterPolicyRulesCleared(resident)
+		assert.NotContains(t, fx.bpf.ClusterPolicyIngressByIdentifier, resident, "a cleanup that succeeded is not repeated")
 	})
 
 	t.Run("a deleted slice's retry repeats only the cleanups that failed", func(t *testing.T) {
@@ -1457,7 +1459,6 @@ func TestClusterPolicySlices_MapReclamation(t *testing.T) {
 	nginx := identifierOf("nginx-aaa")
 
 	t.Run("a policy re-sliced under new names retains only its current slices", func(t *testing.T) {
-		t.Skip("Map1 insert is append-only; see UpdatePodIdentifierToPolicyEndpointMap")
 		fx := newCPEFixture(t)
 		pods := []podRef{localPod("nginx-aaa", "10.1.1.1")}
 		rules := []ruleRef{deny("192.168.90.1/32")}
@@ -1481,7 +1482,6 @@ func TestClusterPolicySlices_MapReclamation(t *testing.T) {
 	})
 
 	t.Run("the delete event for an already-replaced slice changes nothing", func(t *testing.T) {
-		t.Skip("Map1 insert is append-only; see UpdatePodIdentifierToPolicyEndpointMap")
 		fx := newCPEFixture(t)
 		pods := []podRef{localPod("nginx-aaa", "10.1.1.1")}
 		rules := []ruleRef{deny("192.168.90.1/32")}
@@ -1600,6 +1600,7 @@ func TestClusterPolicySlices_MapReclamation(t *testing.T) {
 	// it must never overwrite a verdict the namespaced reconciler already programmed.
 	t.Run("seeding the namespaced default does not overwrite an existing verdict", func(t *testing.T) {
 		fx := newCPEFixture(t)
+		fx.bpf.AttachIdentifier(nginx)
 		require.NoError(t, fx.bpf.UpdatePodStateEbpfMaps(nginx,
 			ebpf.POD_STATE_MAP_KEY, ebpf.POLICIES_APPLIED, true, true))
 
@@ -1678,6 +1679,82 @@ func TestClusterPolicyEndpointSlices_LongPolicyNamesDoNotCollide(t *testing.T) {
 
 		assert.Equal(t, []string{"Deny 192.168.90.2/32"}, fx.clusterPolicyRules(shared),
 			"the surviving policy's slice must not be skipped as a sibling of the deleted one")
+	})
+}
+
+// Direction-aware cp_pod_state: an ingress-only Admin CNP leaves the egress cp_pod_state at
+// DEFAULT_ALLOW. The cluster tier returns PASS on an empty cp map whatever this state is, so
+// it does not change the tier verdict; it feeds the conntrack value. Keeping an empty
+// direction at DEFAULT_ALLOW makes that value change when the direction first gets rules, so
+// established flows are re-evaluated instead of keeping their old verdict.
+func TestClusterPolicySlices_DirectionAwarePodState(t *testing.T) {
+	nginx := identifierOf("nginx-aaa")
+
+	t.Run("ingress-only Admin CNP sets egress cp_pod_state to DEFAULT_ALLOW", func(t *testing.T) {
+		fx := newCPEFixture(t)
+		fx.setSlices(sliceSpec{
+			name:    "cnp-1-aaaaa",
+			parent:  "cnp-1",
+			tier:    policyk8sawsv1.AdminTier,
+			pods:    []podRef{localPod("nginx-aaa", "10.1.1.1")},
+			ingress: []ruleRef{deny("192.168.90.1/32")},
+			// no egress rules
+		})
+		require.NoError(t, fx.reconcile("cnp-1-aaaaa"))
+
+		ingressState, ok := fx.clusterPolicyState(nginx)
+		require.True(t, ok)
+		assert.Equal(t, ebpf.POLICIES_APPLIED, ingressState,
+			"ingress has rules: cp ingress pod_state must be POLICIES_APPLIED")
+
+		egressState, ok := fx.clusterPolicyEgressState(nginx)
+		require.True(t, ok)
+		assert.Equal(t, ebpf.DEFAULT_ALLOW, egressState,
+			"egress has no rules: cp egress pod_state stays DEFAULT_ALLOW so the conntrack value changes when egress rules first arrive")
+	})
+
+	t.Run("egress-only Admin CNP sets ingress cp_pod_state to DEFAULT_ALLOW", func(t *testing.T) {
+		fx := newCPEFixture(t)
+		fx.setSlices(sliceSpec{
+			name:   "cnp-1-aaaaa",
+			parent: "cnp-1",
+			tier:   policyk8sawsv1.AdminTier,
+			pods:   []podRef{localPod("nginx-aaa", "10.1.1.1")},
+			// no ingress rules
+			egress: []ruleRef{deny("10.0.0.0/8")},
+		})
+		require.NoError(t, fx.reconcile("cnp-1-aaaaa"))
+
+		ingressState, ok := fx.clusterPolicyState(nginx)
+		require.True(t, ok)
+		assert.Equal(t, ebpf.DEFAULT_ALLOW, ingressState,
+			"ingress has no rules: cp ingress pod_state stays DEFAULT_ALLOW so the conntrack value changes when ingress rules first arrive")
+
+		egressState, ok := fx.clusterPolicyEgressState(nginx)
+		require.True(t, ok)
+		assert.Equal(t, ebpf.POLICIES_APPLIED, egressState,
+			"egress has rules: cp egress pod_state must be POLICIES_APPLIED")
+	})
+
+	t.Run("both directions active sets both cp_pod_states to POLICIES_APPLIED", func(t *testing.T) {
+		fx := newCPEFixture(t)
+		fx.setSlices(sliceSpec{
+			name:    "cnp-1-aaaaa",
+			parent:  "cnp-1",
+			tier:    policyk8sawsv1.AdminTier,
+			pods:    []podRef{localPod("nginx-aaa", "10.1.1.1")},
+			ingress: []ruleRef{deny("192.168.90.1/32")},
+			egress:  []ruleRef{deny("10.0.0.0/8")},
+		})
+		require.NoError(t, fx.reconcile("cnp-1-aaaaa"))
+
+		ingressState, ok := fx.clusterPolicyState(nginx)
+		require.True(t, ok)
+		assert.Equal(t, ebpf.POLICIES_APPLIED, ingressState)
+
+		egressState, ok := fx.clusterPolicyEgressState(nginx)
+		require.True(t, ok)
+		assert.Equal(t, ebpf.POLICIES_APPLIED, egressState)
 	})
 }
 

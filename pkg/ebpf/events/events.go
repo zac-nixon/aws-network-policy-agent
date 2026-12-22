@@ -36,6 +36,7 @@ var (
 	logStreamName   = ""
 	logGroupName    = ""
 	sequenceToken   = ""
+	logStreamReady  = false
 	EKS_CW_PATH     = "/aws/eks/"
 	NON_EKS_CW_PATH = "/aws/"
 )
@@ -245,6 +246,12 @@ func getTier(tier int) string {
 // separate goroutine.
 func publishDataToCloudwatch(ctx context.Context, message string) {
 	log().Debug("Sending logs to CW")
+	if !logStreamReady {
+		if err := createLogStream(ctx); err != nil {
+			log().Errorf("Failed to create log stream %v", err)
+			return
+		}
+	}
 	input := &cloudwatchlogs.PutLogEventsInput{
 		LogEvents: []types.InputLogEvent{{
 			Message:   aws.String(message),
@@ -254,13 +261,7 @@ func publishDataToCloudwatch(ctx context.Context, message string) {
 		LogStreamName: aws.String(logStreamName),
 	}
 
-	if sequenceToken == "" {
-		err := createLogStream(ctx)
-		if err != nil {
-			log().Errorf("Failed to create log stream %v", err)
-			return
-		}
-	} else {
+	if sequenceToken != "" {
 		input.SequenceToken = aws.String(sequenceToken)
 	}
 
@@ -274,7 +275,7 @@ func publishDataToCloudwatch(ctx context.Context, message string) {
 
 // consumeNonDeny reports whether a non-DENY event produces any output.
 // Non-DENY flow lines are Debug lines and CloudWatch publishes non-DENY only at
-// debug, so above debug nothing uses them. With --policy-event-logs-scope=deny
+// debug, so above debug nothing uses them. With --enable-policy-event-logs=deny-only
 // they are not used either.
 func consumeNonDeny(debugEnabled, denyOnly bool) bool {
 	return debugEnabled && !denyOnly
@@ -286,7 +287,7 @@ func flowDebugEnabled() bool {
 }
 
 // AcceptEventsConsumed reports whether the agent uses ACCEPT events at all,
-// given the configured log level and --policy-event-logs-scope. When it
+// given the configured log level and --enable-policy-event-logs=deny-only. When it
 // returns false the datapath is told not to emit them; the event loop applies
 // the same rule to any that still arrive.
 func AcceptEventsConsumed(denyOnly bool) bool {
@@ -412,6 +413,10 @@ func createLogStream(ctx context.Context) error {
 		LogStreamName: aws.String(name),
 	})
 
+	if err != nil {
+		return err
+	}
 	logStreamName = name
-	return err
+	logStreamReady = true
+	return nil
 }

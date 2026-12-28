@@ -30,7 +30,7 @@ func raceCIDRs(rules []fwrp.EbpfFirewallRules) []string {
 	return out
 }
 
-// raceSetup returns linked reconcilers over objs, and a CNI ADD for web-local1, the first pod on
+// raceSetup returns reconcilers sharing one programmer over objs, and a CNI ADD for web-local1, the first pod on
 // this node of an identifier the policies select through web-remote1 on another node.
 func raceSetup(t *testing.T, bpf *ebpf.MockBpfClient, objs ...client.Object) (client.Client,
 	*controllers.PolicyEndpointsReconciler, *controllers.ClusterPolicyEndpointsReconciler, func() error) {
@@ -39,9 +39,7 @@ func raceSetup(t *testing.T, bpf *ebpf.MockBpfClient, objs ...client.Object) (cl
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
 	pe := controllers.NewPolicyEndpointsReconciler(c, raceNodeIP, bpf)
 	cpe := controllers.NewClusterPolicyEndpointsReconciler(c, raceNodeIP, bpf)
-	t.Cleanup(pe.ShutDownProgramming)
-	t.Cleanup(cpe.ShutDownProgramming)
-	controllers.LinkProgrammers(pe, cpe)
+	controllers.NewTestProgrammer(t, pe, cpe)
 	srv := nprpc.NewNPBackendServer(pe, cpe)
 	cniAdd := func() error {
 		_, err := srv.EnforceNpToPod(context.Background(), &cnirpc.EnforceNpRequest{

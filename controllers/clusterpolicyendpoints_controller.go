@@ -18,7 +18,6 @@ package controllers
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -72,7 +71,6 @@ func NewClusterPolicyEndpointsReconciler(k8sClient client.Client, nodeIP string,
 		nodeIP:             nodeIP,
 		ebpfClient:         ebpfClient,
 		trackerStartTime:   time.Now(),
-		programQueue:       newProgrammingQueue(clusterPolicyEndpointProgrammerName),
 		programmingLatency: newProgrammingLatencyTracker(clusterPolicyProgrammingLatency),
 	}
 	clusterPolicyPrometheusRegister()
@@ -111,11 +109,8 @@ type ClusterPolicyEndpointsReconciler struct {
 	// (map[string][]npatypes.Pod)
 	clusterNetworkPolicyToLocalPodsMap sync.Map
 
-	// Pod identifiers whose cluster-policy eBPF maps need programming
+	// Pod identifiers whose cluster-policy eBPF maps need programming: the Programmer's queue
 	programQueue priorityqueue.PriorityQueue[string]
-	// queuePeer queues an identifier on the PolicyEndpoint programmer (LinkProgrammers). Nil when
-	// this reconciler runs alone.
-	queuePeer func(podIdentifier string)
 
 	ebpfClient ebpf.BpfClient
 }
@@ -225,54 +220,26 @@ func (r *ClusterPolicyEndpointsReconciler) selectedPods(clusterPolicyEndpoints [
 	return selected, localPods
 }
 
-// programIdentifier is stage 2 for one pod identifier. It brings the identifier's cluster-policy
-// eBPF maps in line with every ClusterNetworkPolicy recorded as selecting it, attaching probes
-// for its selected pods on this node first. Any failure, including an attach failure after the
-// maps were written, is returned so the identifier is retried: on this path a missed write can
-// leave a required Deny rule unapplied.
-func (r *ClusterPolicyEndpointsReconciler) programIdentifier(ctx context.Context, podIdentifier string) error {
-	r.programmingLatency.begin(podIdentifier)
-	pass, err := r.programIdentifierMaps(ctx, podIdentifier)
-	// See the PolicyEndpoint programmer: a pass that skipped every attach lands nothing.
-	r.programmingLatency.finish(podIdentifier, err == nil && (pass.wrote || pass.skipped == 0), pass.wrote)
-	if err != nil {
-		log().Errorf("Programming cluster policies for podIdentifier %s failed, will retry: %v", podIdentifier, err)
-		return err
-	}
-	return nil
+// selectedLocalPods returns the identifier's pods on this node that its ClusterNetworkPolicies select.
+func (r *ClusterPolicyEndpointsReconciler) selectedLocalPods(podIdentifier string) []npatypes.Pod {
+	parents := lo.Map(r.clusterPolicyEndpointRefs(podIdentifier), func(ref utils.PolicyEndpointRef, _ int) string { return ref.Parent })
+	return localPodsOf(&r.clusterNetworkPolicyToLocalPodsMap, podIdentifier, parents)
 }
 
-// programIdentifierMaps reports whether it wrote the identifier's maps and how many of its pods
-// could not attach.
-func (r *ClusterPolicyEndpointsReconciler) programIdentifierMaps(ctx context.Context, podIdentifier string) (programmingPass, error) {
-	refs := r.clusterPolicyEndpointRefs(podIdentifier)
-	parents := lo.Map(refs, func(ref utils.PolicyEndpointRef, _ int) string { return ref.Parent })
-	attached, attachErr := attachProbesForIdentifier(r.ebpfClient, podIdentifier,
-		localPodsOf(&r.clusterNetworkPolicyToLocalPodsMap, podIdentifier, parents))
-	// Programs this attach created have empty maps for both policy types. Queue the other
-	// programmer before writing, so that it writes its policies even if this pass then fails.
-	if attached.createdContext && r.queuePeer != nil {
-		r.queuePeer(podIdentifier)
-	}
-
-	// The identifier's pods left the node, or none could attach yet: there is nothing to program.
-	if !r.ebpfClient.HasBPFContext(podIdentifier) {
-		log().Debugf("Skipping cluster policy programming for podIdentifier %s: no eBPF context registered", podIdentifier)
-		return programmingPass{skipped: attached.skipped}, attachErr
-	}
-
-	// Read the identifier's policies again: a reconcile that recorded one while this pass was
-	// creating the identifier's programs found none and did not queue it.
-	refs = r.clusterPolicyEndpointRefs(podIdentifier)
-	clusterPolicyEndpoints, err := r.clusterPolicyEndpointsOf(ctx, podIdentifier, refs)
+// writeMaps brings the identifier's cluster-policy maps in line with every ClusterNetworkPolicy
+// recorded as selecting it, and reports whether it wrote them. Like the network-policy write, it
+// reads the identifier's policies after the pass's attach. On this path a missed write can leave
+// a required Deny rule unapplied, so every failure is returned.
+func (r *ClusterPolicyEndpointsReconciler) writeMaps(ctx context.Context, podIdentifier string) (bool, error) {
+	clusterPolicyEndpoints, err := r.clusterPolicyEndpointsOf(ctx, podIdentifier, r.clusterPolicyEndpointRefs(podIdentifier))
 	if err != nil {
-		return programmingPass{}, errors.Join(attachErr, fmt.Errorf("get cluster policy endpoints for podIdentifier %s: %w", podIdentifier, err))
+		return false, fmt.Errorf("get cluster policy endpoints for podIdentifier %s: %w", podIdentifier, err)
 	}
 	ingressRules, egressRules := r.deriveClusterPolicyFirewallRules(clusterPolicyEndpoints)
 	if err := r.updateClusterPolicyBPFMaps(podIdentifier, ingressRules, egressRules); err != nil {
-		return programmingPass{}, errors.Join(attachErr, err)
+		return false, err
 	}
-	return programmingPass{wrote: true, skipped: attached.skipped}, attachErr
+	return true, nil
 }
 
 func (r *ClusterPolicyEndpointsReconciler) clusterPolicyEndpointRefs(podIdentifier string) []utils.PolicyEndpointRef {
@@ -452,14 +419,10 @@ func (r *ClusterPolicyEndpointsReconciler) GeteBPFClient() ebpf.BpfClient {
 	return r.ebpfClient
 }
 
-// SetupWithManager sets up both stages with the Manager: the ClusterPolicyEndpoint controller on
-// stageOneWorkerCount workers, and the programming controller on programmingWorkerCount.
+// SetupWithManager sets up stage 1 with the Manager, on stageOneWorkerCount workers.
 func (r *ClusterPolicyEndpointsReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager) error {
-	if err := setupEndpointController(mgr, "clusterpolicyendpoint", &policyk8sawsv1.ClusterPolicyEndpoint{},
-		clusterPolicyEndpointParent, r, controller.TypedOptions[EndpointRequest]{MaxConcurrentReconciles: stageOneWorkerCount}); err != nil {
-		return err
-	}
-	return setupProgrammer(mgr, clusterPolicyEndpointProgrammerName, r.programQueue, r.programIdentifier)
+	return setupEndpointController(mgr, "clusterpolicyendpoint", &policyk8sawsv1.ClusterPolicyEndpoint{},
+		clusterPolicyEndpointParent, r, controller.TypedOptions[EndpointRequest]{MaxConcurrentReconciles: stageOneWorkerCount})
 }
 
 func clusterPolicyEndpointParent(cpe *policyk8sawsv1.ClusterPolicyEndpoint) string {

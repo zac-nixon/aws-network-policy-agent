@@ -34,9 +34,10 @@ func newPipeline(t *testing.T, bpf ebpf.BpfClient) (*PolicyEndpointsReconciler, 
 	require.NoError(t, err)
 	pe := NewPolicyEndpointsReconciler(mgr.GetClient(), fixtureNodeIP, bpf)
 	cpe := NewClusterPolicyEndpointsReconciler(mgr.GetClient(), fixtureNodeIP, bpf)
+	programmer := newProgrammer(pe, cpe)
 	require.NoError(t, pe.SetupWithManager(context.Background(), mgr))
 	require.NoError(t, cpe.SetupWithManager(context.Background(), mgr))
-	LinkProgrammers(pe, cpe)
+	require.NoError(t, programmer.SetupWithManager(mgr))
 	start := func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
@@ -88,17 +89,15 @@ func TestPipeline_Envtest(t *testing.T) {
 	cpe.programQueue.Add(early)
 	start()
 
-	// Each controller runs one worker in each stage. This checks only the counts; what one
-	// programming worker does during a rollout is
+	// Each controller runs one stage-1 worker, and the shared programmer programmingWorkerCount.
+	// This checks only the counts; what a programming worker does during a rollout is
 	// TestProgramIdentifier_RolloutIntervalIsWrittenOnlyByAPassInsideIt.
 	workers := func(controller string) float64 {
 		return controllerMetric(t, "controller_runtime_max_concurrent_reconciles", controller)
 	}
-	require.Eventually(t, func() bool {
-		return workers(policyEndpointProgrammerName) != 0 && workers(clusterPolicyEndpointProgrammerName) != 0
-	}, 30*time.Second, 100*time.Millisecond, "the programming controllers start")
-	require.Equal(t, 1.0, workers(policyEndpointProgrammerName))
-	require.Equal(t, 1.0, workers(clusterPolicyEndpointProgrammerName))
+	require.Eventually(t, func() bool { return workers(programmerName) != 0 },
+		30*time.Second, 100*time.Millisecond, "the programming controller starts")
+	require.Equal(t, float64(programmingWorkerCount), workers(programmerName))
 	require.Equal(t, 1.0, workers("policyendpoint"))
 	require.Equal(t, 1.0, workers("clusterpolicyendpoint"))
 
@@ -194,8 +193,9 @@ func (c *failingWrites) UpdateClusterPolicyEbpfMaps(podIdentifier string, ingres
 	return c.MockBpfClient.UpdateClusterPolicyEbpfMaps(podIdentifier, ingress, egress)
 }
 
-// Each programming controller retries a failed pass until it lands, with nothing else queueing
-// the identifier, and counts the failures as reconcile errors.
+// The programmer retries a failed pass until it lands, with nothing else queueing the identifier,
+// and counts the failures as reconcile errors. Each pass writes both types, so a pass fails
+// while either type's injected failures last.
 func TestPipeline_Envtest_FailedPassIsRetried(t *testing.T) {
 	const failures = 2
 	web := utils.GetPodIdentifier("web-aaa", envtestNamespace)
@@ -206,7 +206,7 @@ func TestPipeline_Envtest_FailedPassIsRetried(t *testing.T) {
 	reconcileErrors := func(controller string) float64 {
 		return controllerMetric(t, "controller_runtime_reconcile_errors_total", controller)
 	}
-	nsErrors, clusterErrors := reconcileErrors(policyEndpointProgrammerName), reconcileErrors(clusterPolicyEndpointProgrammerName)
+	before := reconcileErrors(programmerName)
 	start()
 
 	require.NoError(t, direct.Create(context.Background(), envtestPE("np-1-aaaaa", "np-1", "web-aaa", "192.168.90.1/32", "10.1.1.1")))
@@ -215,7 +215,8 @@ func TestPipeline_Envtest_FailedPassIsRetried(t *testing.T) {
 		ingress, _, clusterIngress, _, _, _ := bpf.Snapshot(web)
 		return slices.Equal(cidrsOf(ingress), []string{"192.168.90.1/32"}) &&
 			slices.Equal(actionCIDRsOf(clusterIngress), []string{"Deny 192.168.91.1/32"})
-	}, "both programmers retry their failed passes until the rules land")
-	require.Equal(t, nsErrors+failures, reconcileErrors(policyEndpointProgrammerName))
-	require.Equal(t, clusterErrors+failures, reconcileErrors(clusterPolicyEndpointProgrammerName))
+	}, "the programmer retries its failed passes until the rules land")
+	errs := reconcileErrors(programmerName) - before
+	require.GreaterOrEqual(t, errs, float64(failures))
+	require.LessOrEqual(t, errs, float64(2*failures))
 }

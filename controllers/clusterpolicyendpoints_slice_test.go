@@ -1597,19 +1597,20 @@ func TestClusterPolicySlices_MapReclamation(t *testing.T) {
 	})
 
 	// Programming a cluster policy seeds the namespaced tier's default with BPF_NOEXIST, so
-	// it must never overwrite a verdict the namespaced reconciler already programmed.
+	// it must never overwrite a verdict a network policy already programmed.
 	t.Run("seeding the namespaced default does not overwrite an existing verdict", func(t *testing.T) {
-		fx := newCPEFixture(t)
-		fx.bpf.AttachIdentifier(nginx)
-		require.NoError(t, fx.bpf.UpdatePodStateEbpfMaps(nginx,
-			ebpf.POD_STATE_MAP_KEY, ebpf.POLICIES_APPLIED, true, true))
+		pfx, cfx := linkedFixtures(t)
+		pfx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1",
+			pods:    []podRef{localPod("nginx-aaa", "10.1.1.1")},
+			ingress: []ruleRef{allow("192.168.90.1/32")}, egress: []ruleRef{allow("192.168.90.2/32")}})
+		pfx.reconcileAll()
 
-		fx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1",
+		cfx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1",
 			pods:    []podRef{localPod("nginx-aaa", "10.1.1.1")},
 			ingress: []ruleRef{deny("192.168.90.1/32")}})
-		require.NoError(t, fx.reconcile("cnp-1-aaaaa"))
+		require.NoError(t, cfx.reconcile("cnp-1-aaaaa"))
 
-		state, ok := fx.bpf.PodStateByIdentifier[ebpf.PodStateKey{
+		state, ok := cfx.bpf.PodStateByIdentifier[ebpf.PodStateKey{
 			PodIdentifier: nginx, MapKey: ebpf.POD_STATE_MAP_KEY,
 		}]
 		require.True(t, ok)

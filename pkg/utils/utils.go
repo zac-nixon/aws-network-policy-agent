@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"unsafe"
 
@@ -57,6 +58,16 @@ var NamespacedBPFMaps = []string{
 	TC_CLUSTER_POLICY_EGRESS_MAP,
 	TC_INGRESS_POD_STATE_MAP,
 	TC_EGRESS_POD_STATE_MAP,
+}
+
+// NamespacedBPFMapsForDirection returns the maps expected in a loaded BPF
+// program for the given direction. Each program only defines its own
+// direction's maps.
+func NamespacedBPFMapsForDirection(direction string) []string {
+	if direction == "egress" {
+		return []string{TC_EGRESS_MAP, TC_CLUSTER_POLICY_EGRESS_MAP, TC_EGRESS_POD_STATE_MAP}
+	}
+	return []string{TC_INGRESS_MAP, TC_CLUSTER_POLICY_INGRESS_MAP, TC_INGRESS_POD_STATE_MAP}
 }
 
 func log() logger.Logger {
@@ -252,6 +263,12 @@ func GetPodStateBPFMapPinPathFromPodIdentifier(podIdentifier string, direction s
 	return pinPath
 }
 
+// GetBPFMapPinPath returns the bpffs pin path for an individual map belonging
+// to a pod load. mapName is a key from NamespacedBPFMaps.
+func GetBPFMapPinPath(podIdentifier, mapName string) string {
+	return BPF_MAPS_PIN_PATH_DIRECTORY + podIdentifier + "_" + mapName
+}
+
 func GetPolicyEndpointIdentifier(policyEndpointName, policyNamespace string) string {
 	return policyEndpointName + "/" + policyNamespace
 }
@@ -351,7 +368,7 @@ func ComputeTrieValueForCPE(l4Info []L4Rule) []byte {
 		action := deriveActionValueForCPE(l4Entry.Action)
 		priority := l4Entry.Priority*10 + action
 
-		log().Infof("L4 values: protocol: %v startPort: %v endPort: %v action: %v, priority: %v", protocol, startPort, endPort, l4Entry.Action, priority)
+		log().Debugf("L4 values: protocol: %v startPort: %v endPort: %v action: %v, priority: %v", protocol, startPort, endPort, l4Entry.Action, priority)
 		binary.LittleEndian.PutUint32(value[startOffset:startOffset+4], uint32(protocol))
 		startOffset += 4
 		binary.LittleEndian.PutUint32(value[startOffset:startOffset+4], uint32(priority))
@@ -503,13 +520,16 @@ func IsNodeIP(nodeIP string, ipCidr string) bool {
 	return false
 }
 
+// IsNonHostCIDR reports whether ipAddr is a CIDR covering more than one
+// address: its prefix is shorter than its own family's address length, /32
+// for IPv4 and /128 for IPv6. An IPv6 /32 is a network. It returns false for
+// input that is not a CIDR.
 func IsNonHostCIDR(ipAddr string) bool {
-	ipSplit := strings.Split(ipAddr, "/")
-	//Ignore Catch All IP entry as well
-	if ipSplit[1] != "32" && ipSplit[1] != "128" {
-		return true
+	prefix, err := netip.ParsePrefix(ipAddr)
+	if err != nil {
+		return false
 	}
-	return false
+	return prefix.Bits() < prefix.Addr().BitLen()
 }
 
 func ConvByteArrayToIP(ipInInt uint32) string {

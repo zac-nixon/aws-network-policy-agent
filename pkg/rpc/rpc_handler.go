@@ -118,10 +118,9 @@ func (s *server) EnforceNpToPod(ctx context.Context, in *rpc.EnforceNpRequest) (
 		return nil, err
 	}
 	// A pass that ran while this ADD derived its rules is overwritten by them, so queue a pass
-	// that runs after the ADD, on every return path.
+	// that runs after the ADD, on every return path. The pass programs both policy types.
 	if isFirstPodInPodIdentifier {
 		defer s.policyReconciler.QueueProgramming(podIdentifier)
-		defer s.clusterPolicyReconciler.QueueProgramming(podIdentifier)
 	}
 	var ingressPodState, egressPodState int
 

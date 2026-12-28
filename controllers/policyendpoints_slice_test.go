@@ -658,28 +658,27 @@ func TestPolicySlices_MapReclamation(t *testing.T) {
 	})
 
 	t.Run("restoring a deselected pod to baseline leaves the cluster tier untouched", func(t *testing.T) {
-		fx := newPEFixture(t)
-		fx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1",
+		pfx, cfx := linkedFixtures(t)
+		cfx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1",
+			pods:    []podRef{localPod("nginx-aaa", "10.1.1.1")},
+			ingress: []ruleRef{deny("192.168.90.9/32")}, egress: []ruleRef{deny("192.168.90.8/32")}})
+		require.NoError(t, cfx.reconcile("cnp-1-aaaaa"))
+		pfx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1",
 			pods:    []podRef{localPod("nginx-aaa", "10.1.1.1")},
 			ingress: []ruleRef{allow("192.168.90.1/32")}})
-		fx.reconcileAll()
+		pfx.reconcileAll()
 
-		// A ClusterNetworkPolicy independently programmed the cluster half of the pod-state
-		// map. The namespaced tier must never write that key, only seed it when absent.
-		require.NoError(t, fx.bpf.UpdatePodStateEbpfMaps(nginx,
-			ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, ebpf.POLICIES_APPLIED, true, true))
-
-		// The policy stops selecting the pod. Nothing else tracks the identifier, so the
-		// namespaced tier drops to its baseline.
-		fx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1",
+		// The network policy stops selecting the pod. Nothing else tracks the identifier's
+		// namespaced tier, so it drops to its baseline; the cluster policy still selects it.
+		pfx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1",
 			ingress: []ruleRef{allow("192.168.90.1/32")}})
-		require.NoError(t, fx.reconcileDeleted("np-1-aaaaa"))
+		require.NoError(t, pfx.reconcile("np-1-aaaaa"))
 
-		state, ok := fx.podState(nginx)
+		state, ok := pfx.podState(nginx)
 		require.True(t, ok, "the deselected pod must have its namespaced state rewritten")
 		assert.Equal(t, ebpf.DEFAULT_ALLOW, state)
 
-		clusterState, ok := fx.clusterTierState(nginx)
+		clusterState, ok := pfx.clusterTierState(nginx)
 		require.True(t, ok, "the cluster tier's entry must still be there")
 		assert.Equal(t, ebpf.POLICIES_APPLIED, clusterState,
 			"a namespaced baseline restore must not downgrade a cluster policy's verdict")

@@ -26,14 +26,24 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// newTestPolicyEndpointsReconciler is NewPolicyEndpointsReconciler for a test that owns the
-// reconciler: its programming queue, whose goroutines start at construction, is shut down when
-// the test ends. A reconciler whose queue a manager or the test's own workers shut down must use
-// NewPolicyEndpointsReconciler, as a second ShutDown panics.
+// testProgrammers maps each reconciler a test built to its Programmer.
+var testProgrammers sync.Map
+
+// newProgrammer is NewProgrammer for a test. Whoever runs its workers shuts its queue down: a second
+// ShutDown panics.
+func newProgrammer(pe *PolicyEndpointsReconciler, cpe *ClusterPolicyEndpointsReconciler) *Programmer {
+	p := NewProgrammer(pe, cpe)
+	testProgrammers.Store(pe, p)
+	testProgrammers.Store(cpe, p)
+	return p
+}
+
+// newTestPolicyEndpointsReconciler joins a new reconciler to a cluster-policy one with no policies,
+// and shuts the programming queue down when the test ends.
 func newTestPolicyEndpointsReconciler(tb testing.TB, k8sClient client.Client, nodeIP string,
 	ebpfClient ebpf.BpfClient) *PolicyEndpointsReconciler {
 	r := NewPolicyEndpointsReconciler(k8sClient, nodeIP, ebpfClient)
-	tb.Cleanup(r.programQueue.ShutDown)
+	tb.Cleanup(newProgrammer(r, NewClusterPolicyEndpointsReconciler(k8sClient, nodeIP, ebpfClient)).queue.ShutDown)
 	return r
 }
 
@@ -41,8 +51,18 @@ func newTestPolicyEndpointsReconciler(tb testing.TB, k8sClient client.Client, no
 func newTestClusterPolicyEndpointsReconciler(tb testing.TB, k8sClient client.Client, nodeIP string,
 	ebpfClient ebpf.BpfClient) *ClusterPolicyEndpointsReconciler {
 	r := NewClusterPolicyEndpointsReconciler(k8sClient, nodeIP, ebpfClient)
-	tb.Cleanup(r.programQueue.ShutDown)
+	tb.Cleanup(newProgrammer(NewPolicyEndpointsReconciler(k8sClient, nodeIP, ebpfClient), r).queue.ShutDown)
 	return r
+}
+
+func (r *PolicyEndpointsReconciler) programIdentifier(ctx context.Context, podIdentifier string) error {
+	p, _ := testProgrammers.Load(r)
+	return p.(*Programmer).program(ctx, podIdentifier)
+}
+
+func (r *ClusterPolicyEndpointsReconciler) programIdentifier(ctx context.Context, podIdentifier string) error {
+	p, _ := testProgrammers.Load(r)
+	return p.(*Programmer).program(ctx, podIdentifier)
 }
 
 // drainProgramming runs one programming pass for every identifier ready in queue, as the

@@ -506,32 +506,30 @@ func TestProgramIdentifier_EmptyLivePolicyEndpointIsDefaultAllowInStrictMode(t *
 }
 
 // linkedFixtures returns a PolicyEndpoint and a ClusterPolicyEndpoint fixture that share one BPF
-// client, with their programmers linked as main links them. The client reports an attach that
-// creates an identifier's programs, as the real one does.
+// client and one programmer, as main wires them. The client reports an attach that creates an
+// identifier's programs, as the real one does.
 func linkedFixtures(t *testing.T) (*peFixture, *cpeFixture) {
 	pfx, cfx := newPEFixture(t), newCPEFixture(t)
 	cfx.bpf = pfx.bpf
 	cfx.r.ebpfClient = pfx.bpf
 	pfx.bpf.ReportFirstAttach = true
-	LinkProgrammers(pfx.r, cfx.r)
+	t.Cleanup(newProgrammer(pfx.r, cfx.r).queue.ShutDown)
 	return pfx, cfx
 }
 
-// drainBoth runs both programmers until neither has work, as their workers would.
+// drainBoth runs the shared programmer until it has no work, as its workers would.
 func drainBoth(t *testing.T, pfx *peFixture, cfx *cpeFixture) {
 	t.Helper()
-	for i := 0; pfx.r.programQueue.Len() > 0 || cfx.r.programQueue.Len() > 0; i++ {
-		require.Less(t, i, 10, "the programmers keep queueing each other")
+	for i := 0; pfx.r.programQueue.Len() > 0; i++ {
+		require.Less(t, i, 10, "the programmer keeps requeueing")
 		require.NoError(t, pfx.r.drainProgramming(context.TODO()))
-		require.NoError(t, cfx.r.drainProgramming(context.TODO()))
 	}
 }
 
 // A policy that selects an identifier only through a replica on another node does not queue it,
-// yet its rules apply to the identifier's replicas here. When the other controller's pass creates
-// the identifier's programs, both policy types' maps are new, so that pass queues the
-// identifier on the other programmer, which writes its policy.
-func TestProgramIdentifier_CreatingProgramsQueuesThePeerProgrammer(t *testing.T) {
+// yet its rules apply to the identifier's replicas here. When a pass creates the identifier's
+// programs, both policy types' maps are new, and the same pass writes both.
+func TestProgramIdentifier_NewProgramsGetBothPolicyTypes(t *testing.T) {
 	db := identifierOf("db-0")
 
 	t.Run("network policy pass creates them", func(t *testing.T) {
@@ -555,8 +553,12 @@ func TestProgramIdentifier_CreatingProgramsQueuesThePeerProgrammer(t *testing.T)
 		pfx, cfx := linkedFixtures(t)
 		pfx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1",
 			pods: []podRef{remotePod("db-2", "10.1.2.12")}, ingress: []ruleRef{allow("192.168.90.1/32")}})
+		pe := pfx.store["np-1-aaaaa"]
+		pe.Annotations = triggerAnnotations(time.Now().Format(time.RFC3339Nano))
+		pfx.store["np-1-aaaaa"] = pe
 		require.NoError(t, pfx.reconcile("np-1-aaaaa"))
 		require.False(t, pfx.bpf.HasBPFContext(db))
+		e2e := histSampleCount(t, policyProgrammingLatency)
 
 		cfx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1", priority: 1,
 			pods: []podRef{localPod("db-0", "10.1.1.10")}, ingress: []ruleRef{deny("192.168.90.9/32")}})
@@ -567,9 +569,11 @@ func TestProgramIdentifier_CreatingProgramsQueuesThePeerProgrammer(t *testing.T)
 		assert.Equal(t, []string{"192.168.90.1/32"}, pfx.ingressCIDRs(db),
 			"the network policy reaches the identifier whose programs the cluster policy pass created")
 		pfx.assertPodStates(db, POLICIES_APPLIED, DEFAULT_ALLOW)
+		assert.Equal(t, uint64(0), histSampleCount(t, policyProgrammingLatency)-e2e,
+			"no network-policy change waited on db: np-1 selects it only elsewhere and had no programs here to queue")
 	})
 
-	t.Run("the peer is queued even when the creating pass's write fails", func(t *testing.T) {
+	t.Run("the cluster policy is written even when the creating network-policy write fails", func(t *testing.T) {
 		pfx, cfx := linkedFixtures(t)
 		cfx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1", priority: 1,
 			pods: []podRef{remotePod("db-2", "10.1.2.12")}, ingress: []ruleRef{deny("192.168.90.9/32")}})
@@ -581,19 +585,17 @@ func TestProgramIdentifier_CreatingProgramsQueuesThePeerProgrammer(t *testing.T)
 			pods: []podRef{localPod("db-0", "10.1.1.10")}, ingress: []ruleRef{allow("192.168.90.1/32")}})
 		require.NoError(t, pfx.r.reconcile(context.TODO(), pfx.request("np-1-aaaaa", "np-1")))
 		require.ErrorIs(t, pfx.r.drainProgramming(context.TODO()), writeFailed)
-
-		require.NoError(t, cfx.r.drainProgramming(context.TODO()))
-		assert.Equal(t, []string{"Deny 192.168.90.9/32"}, cfx.clusterPolicyRules(db), "the peer programs its plane")
+		assert.Equal(t, []string{"Deny 192.168.90.9/32"}, cfx.clusterPolicyRules(db), "the same pass programs the cluster policy")
 		ingress, egress, ok := pfx.bpf.PodStateEntries(db, ebpf.POD_STATE_MAP_KEY)
 		require.True(t, ok)
-		assert.Equal(t, []int{POLICIES_APPLIED, DEFAULT_ALLOW}, []int{ingress, egress}, "the peer's seed keeps the failed pass's pin")
+		assert.Equal(t, []int{POLICIES_APPLIED, DEFAULT_ALLOW}, []int{ingress, egress}, "the cluster-policy seed keeps the failed write's pin")
 
 		pfx.bpf.UpdateEbpfMapsErrFor = nil
 		drainBoth(t, pfx, cfx)
-		assert.Equal(t, []string{"192.168.90.1/32"}, pfx.ingressCIDRs(db), "the creating programmer's retry lands")
+		assert.Equal(t, []string{"192.168.90.1/32"}, pfx.ingressCIDRs(db), "the retry lands")
 	})
 
-	t.Run("the peer is queued even when the creating cluster policy pass's write fails", func(t *testing.T) {
+	t.Run("the network policy is written even when the creating cluster-policy write fails", func(t *testing.T) {
 		pfx, cfx := linkedFixtures(t)
 		pfx.setSlices(sliceSpec{name: "np-1-aaaaa", parent: "np-1",
 			pods: []podRef{remotePod("db-2", "10.1.2.12")}, ingress: []ruleRef{allow("192.168.90.1/32")}})
@@ -605,17 +607,14 @@ func TestProgramIdentifier_CreatingProgramsQueuesThePeerProgrammer(t *testing.T)
 			pods: []podRef{localPod("db-0", "10.1.1.10")}, ingress: []ruleRef{deny("192.168.90.9/32")}})
 		require.NoError(t, cfx.r.reconcile(context.TODO(), cpeRequest("cnp-1-aaaaa", "cnp-1")))
 		require.ErrorIs(t, cfx.r.drainProgramming(context.TODO()), writeFailed)
-
-		require.NoError(t, pfx.r.drainProgramming(context.TODO()))
-		assert.Equal(t, []string{"192.168.90.1/32"}, pfx.ingressCIDRs(db), "the peer programs its plane")
+		assert.Equal(t, []string{"192.168.90.1/32"}, pfx.ingressCIDRs(db), "the same pass programs the network policy")
 
 		cfx.bpf.UpdateClusterPolicyEbpfMapsErrFor = nil
 		drainBoth(t, pfx, cfx)
-		assert.Equal(t, []string{"Deny 192.168.90.9/32"}, cfx.clusterPolicyRules(db), "the creating programmer's retry lands")
+		assert.Equal(t, []string{"Deny 192.168.90.9/32"}, cfx.clusterPolicyRules(db), "the retry lands")
 	})
 
-	// The retries find the programs in place, so only the creating pass can queue the peer.
-	t.Run("the peer is queued even when another replica's attach fails", func(t *testing.T) {
+	t.Run("the cluster policy is written even when another replica's attach fails", func(t *testing.T) {
 		pfx, cfx := linkedFixtures(t)
 		cfx.setSlices(sliceSpec{name: "cnp-1-aaaaa", parent: "cnp-1", priority: 1,
 			pods: []podRef{remotePod("db-2", "10.1.2.12")}, ingress: []ruleRef{deny("192.168.90.9/32")}})
@@ -627,9 +626,6 @@ func TestProgramIdentifier_CreatingProgramsQueuesThePeerProgrammer(t *testing.T)
 			pods: []podRef{localPod("db-0", "10.1.1.10"), localPod("db-1", "10.1.1.11")}})
 		require.NoError(t, pfx.r.reconcile(context.TODO(), pfx.request("np-1-aaaaa", "np-1")))
 		require.ErrorIs(t, pfx.r.drainProgramming(context.TODO()), attachFailed)
-		require.ErrorIs(t, pfx.r.drainProgramming(context.TODO()), attachFailed)
-
-		require.NoError(t, cfx.r.drainProgramming(context.TODO()))
 		assert.Equal(t, []string{"Deny 192.168.90.9/32"}, cfx.clusterPolicyRules(db))
 	})
 }

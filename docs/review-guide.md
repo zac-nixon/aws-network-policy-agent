@@ -751,7 +751,7 @@ Blocking when: a failure that leaves rules, pod state or an attach wrong is logg
 - `cleanUpPolicyEndpoint` does the same: `:252`, `:261`. The CPE reconciler: `clusterpolicyendpoints_controller.go:222-237`.
 - `attachProbesForIdentifier` records each pod's attach failure and continues: `controllers/shared.go:54-77`.
 
-With the two-stage reconcile ([#838](https://github.com/aws/aws-network-policy-agent/pull/838)), `programIdentifierMaps`, in both policy controllers, joins an identifier's attach and map-write failures and returns them, so the programming queue retries the identifier.
+With the two-stage reconcile ([#838](https://github.com/aws/aws-network-policy-agent/pull/838)), `Programmer.program` joins an identifier's attach failures and both policy types' map-write failures and returns them, so the programming queue retries the identifier.
 
 **Cites.** NPA 4bf96cf: `pkg/config/runtime_config.go:35` (`SyncPeriod`, no reader in `main.go`, `pkg/` or `controllers/`), `runtime_config.go:66-72` (`BuildRuntimeOptions`). controller-runtime v0.25.2: `pkg/internal/controller/controller.go:485-497` (rate-limited requeue on error; `TerminalError` is only counted), `:554-556` (`AddRateLimited`), `pkg/cache/cache.go:45` (`defaultSyncPeriod = 10 * time.Hour`), `:457`.
 

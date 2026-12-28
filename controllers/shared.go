@@ -15,13 +15,10 @@ import (
 // here once rather than being kept in step by hand in both files.
 
 // attachOutcome counts what attachProbesForIdentifier skipped, so a caller can tell a pass that
-// only skipped from one that failed, and reports whether it created the identifier's programs.
+// only skipped from one that failed.
 type attachOutcome struct {
 	// skipped is the number of pods whose attach cannot be retried into success.
 	skipped int
-	// createdContext is true when an attach found the identifier without a complete program set,
-	// so the rule maps of both policy types are new and empty.
-	createdContext bool
 }
 
 // attachProbesForIdentifier attaches eBPF probes for every pod in targetPods that belongs to
@@ -54,9 +51,8 @@ func attachProbesForIdentifier(ebpfClient ebpf.BpfClient, podIdentifier string,
 		}
 
 		// podConfirmedLive=false: endpoints can still list pods already deleted from this node.
-		created, err := ebpfClient.AttacheBPFProbes(pod.NamespacedName, podIdentifier,
+		_, err := ebpfClient.AttacheBPFProbes(pod.NamespacedName, podIdentifier,
 			ebpf.INTERFACE_COUNT_UNKNOWN, false)
-		outcome.createdContext = outcome.createdContext || created
 		if err != nil {
 			if errors.Is(err, ebpf.ErrProbeAttachSkipped) {
 				outcome.skipped++

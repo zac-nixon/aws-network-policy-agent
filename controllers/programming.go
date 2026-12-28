@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -24,25 +25,25 @@ import (
 // parent policy selects from its live slices, records that in the reconciler's maps, and queues
 // every pod identifier whose eBPF maps may have changed. It never touches eBPF state.
 //
-// Stage 2 programs one pod identifier at a time: it attaches probes for the identifier's
-// selected pods on this node, then rewrites the identifier's maps from the recorded state and
-// the informer cache as they are when the pass runs. The queue never hands one identifier to two
-// workers at once, and reprocesses an identifier queued while it was being processed, so the
+// Stage 2 is one programmer for both policy types, keyed by pod identifier. A pass attaches probes
+// for the identifier's selected pods on this node, then rewrites its network-policy and its
+// cluster-policy maps from the recorded state and the informer cache as they are when the pass
+// runs. The queue never hands one identifier to two workers at once, and reprocesses an
+// identifier queued while it was being processed, so identifiers program in parallel and the
 // last pass for an identifier always reads the newest state. A failed pass is retried with
 // backoff until one succeeds.
 
 const (
-	policyEndpointProgrammerName        = "policyendpoint-programmer"
-	clusterPolicyEndpointProgrammerName = "clusterpolicyendpoint-programmer"
+	programmerName = "identifier-programmer"
 
 	programmingRetryBaseDelay = 5 * time.Millisecond
 	programmingRetryMaxDelay  = 30 * time.Second
 
-	// programmingWorkerCount is the number of stage-2 workers per controller; it isn't
-	// configurable. More would be safe, but with a backlog one worker reaches an identifier later,
-	// so its pass more often reads both of a rollout's updates. That narrows the rollout interval
-	// (see identifiersToProgram) without closing it.
-	programmingWorkerCount = 1
+	// programmingWorkerCount is the number of stage-2 workers; it isn't configurable. Each holds
+	// one identifier's rule sets while it writes them, so peak memory grows with it. With a
+	// backlog, more workers reach an identifier sooner, so a pass less often reads both of a
+	// rollout's updates and the rollout interval (see identifiersToProgram) is hit more often.
+	programmingWorkerCount = 2
 
 	// stageOneWorkerCount is the number of (slice, parent) workers of each controller. Stage 1
 	// must run on one: a reconcile reads and rewrites a policy's recorded state in steps that are
@@ -50,47 +51,72 @@ const (
 	stageOneWorkerCount = 1
 )
 
-// LinkProgrammers lets each controller's programming pass queue an identifier on the other's
-// programmer when its attach creates the identifier's programs. The rule maps of both policy
-// types are new then, and the other controller may have nothing queued for the identifier: one
-// whose policies select it only on other nodes does not queue it.
-func LinkProgrammers(pe *PolicyEndpointsReconciler, cpe *ClusterPolicyEndpointsReconciler) {
-	pe.queuePeer = cpe.programQueue.Add
-	cpe.queuePeer = pe.programQueue.Add
+// Programmer is stage 2. A pass attaches the identifier's pods that either policy type selects
+// here, then writes its network-policy and its cluster-policy maps. Both writes run even if the
+// other fails, and any failure retries the whole pass, which rewrites only entries that changed.
+type Programmer struct {
+	queue priorityqueue.PriorityQueue[string]
+	pe    *PolicyEndpointsReconciler
+	cpe   *ClusterPolicyEndpointsReconciler
 }
 
-// QueueProgramming queues podIdentifier for a programming pass.
-func (r *PolicyEndpointsReconciler) QueueProgramming(podIdentifier string) {
-	r.programQueue.Add(podIdentifier)
+// NewProgrammer returns the stage 2 that pe and cpe queue identifiers on. Its queue exists from
+// construction, so adding to it never blocks, even before the manager starts the workers.
+func NewProgrammer(pe *PolicyEndpointsReconciler, cpe *ClusterPolicyEndpointsReconciler) *Programmer {
+	p := &Programmer{pe: pe, cpe: cpe,
+		queue: priorityqueue.New[string](programmerName, func(o *priorityqueue.Opts[string]) {
+			o.RateLimiter = workqueue.NewTypedItemExponentialFailureRateLimiter[string](
+				programmingRetryBaseDelay, programmingRetryMaxDelay)
+		})}
+	pe.programQueue, cpe.programQueue = p.queue, p.queue
+	return p
 }
 
-// QueueProgramming queues podIdentifier for a programming pass.
-func (r *ClusterPolicyEndpointsReconciler) QueueProgramming(podIdentifier string) {
-	r.programQueue.Add(podIdentifier)
-}
-
-// newProgrammingQueue returns a stage-2 queue. It exists from construction, so adding to it never
-// blocks, even before the manager starts the programming workers.
-func newProgrammingQueue(name string) priorityqueue.PriorityQueue[string] {
-	return priorityqueue.New[string](name, func(o *priorityqueue.Opts[string]) {
-		o.RateLimiter = workqueue.NewTypedItemExponentialFailureRateLimiter[string](
-			programmingRetryBaseDelay, programmingRetryMaxDelay)
-	})
-}
-
-// setupProgrammer registers the stage-2 controller that runs program on the identifiers in queue.
-func setupProgrammer(mgr ctrl.Manager, name string, queue priorityqueue.PriorityQueue[string],
-	program func(context.Context, string) error) error {
-	_, err := controller.NewTyped[string](name, mgr, controller.TypedOptions[string]{
+// SetupWithManager registers the programming controller, on programmingWorkerCount workers.
+func (p *Programmer) SetupWithManager(mgr ctrl.Manager) error {
+	_, err := controller.NewTyped[string](programmerName, mgr, controller.TypedOptions[string]{
 		Reconciler: reconcile.TypedFunc[string](func(ctx context.Context, podIdentifier string) (reconcile.Result, error) {
-			return reconcile.Result{}, program(ctx, podIdentifier)
+			return reconcile.Result{}, p.program(ctx, podIdentifier)
 		}),
 		MaxConcurrentReconciles: programmingWorkerCount,
 		NewQueue: func(string, workqueue.TypedRateLimiter[string]) workqueue.TypedRateLimitingInterface[string] {
-			return queue
+			return p.queue
 		},
 	})
 	return err
+}
+
+// program runs one pass for podIdentifier.
+func (p *Programmer) program(ctx context.Context, podIdentifier string) error {
+	p.pe.programmingLatency.begin(podIdentifier)
+	p.cpe.programmingLatency.begin(podIdentifier)
+	attached, err := attachProbesForIdentifier(p.pe.ebpfClient, podIdentifier,
+		uniquePods(append(p.pe.selectedLocalPods(podIdentifier), p.cpe.selectedLocalPods(podIdentifier)...)))
+
+	// The identifier's pods left the node, or none could attach yet: there is nothing to program.
+	var nsWrote, clusterWrote bool
+	if p.pe.ebpfClient.HasBPFContext(podIdentifier) {
+		var nsErr, clusterErr error
+		nsWrote, nsErr = p.pe.writeMaps(ctx, podIdentifier)
+		clusterWrote, clusterErr = p.cpe.writeMaps(ctx, podIdentifier)
+		err = errors.Join(err, nsErr, clusterErr)
+	} else {
+		log().Debugf("Skipping programming for podIdentifier %s: no eBPF context registered", podIdentifier)
+	}
+
+	// A pass that skipped every attach programmed nothing and is not retried; the pass that
+	// programs the pods records the latency.
+	p.pe.programmingLatency.finish(podIdentifier, err == nil && (nsWrote || attached.skipped == 0), nsWrote)
+	p.cpe.programmingLatency.finish(podIdentifier, err == nil && (clusterWrote || attached.skipped == 0), clusterWrote)
+	if err != nil {
+		log().Errorf("Programming podIdentifier %s failed, will retry: %v", podIdentifier, err)
+	}
+	return err
+}
+
+// QueueProgramming queues podIdentifier for a programming pass of both policy types.
+func (r *PolicyEndpointsReconciler) QueueProgramming(podIdentifier string) {
+	queueIdentifiers(r.programQueue, []string{podIdentifier})
 }
 
 // identifiersToProgram returns the identifiers a policy's reconcile must queue, so that each one's
@@ -130,7 +156,12 @@ func identifiersToProgram(ebpfClient ebpf.BpfClient, selected map[string]bool, s
 	return slices.Compact(podIdentifiers)
 }
 
+// queueIdentifiers queues podIdentifiers on stage 2. A reconciler that NewProgrammer has not
+// joined to one has no stage 2 and queues nothing.
 func queueIdentifiers(queue priorityqueue.PriorityQueue[string], podIdentifiers []string) {
+	if queue == nil {
+		return
+	}
 	for _, podIdentifier := range podIdentifiers {
 		queue.Add(podIdentifier)
 	}
@@ -152,14 +183,6 @@ func localPodsOf(localPodsByPolicy *sync.Map, podIdentifier string, policyKeys [
 // across recreation but not its address, so two slices can list it with different IPs.
 func uniquePods(pods []npatypes.Pod) []npatypes.Pod {
 	return lo.UniqBy(pods, func(pod npatypes.Pod) types.NamespacedName { return pod.NamespacedName })
-}
-
-// programmingPass is what one programming pass for an identifier did.
-type programmingPass struct {
-	// wrote is true when the identifier's maps were written.
-	wrote bool
-	// skipped is the number of pods whose attach cannot be retried into success.
-	skipped int
 }
 
 // changeTriggerTime returns the last-change-trigger-time annotation NPC set on a policy endpoint,

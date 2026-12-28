@@ -47,7 +47,7 @@ func TestPolicyEndpointReconcile(t *testing.T) {
 
 	t.Run("Reconcile call for Create PolicyEndpoint with PodEndpoint local to Node", func(t *testing.T) {
 		mockClient := mock_client.NewMockClient(ctrl)
-		policyEndpointReconciler := NewPolicyEndpointsReconciler(mockClient, nodeIp, &ebpf.MockBpfClient{}, false)
+		policyEndpointReconciler := newTestPolicyEndpointsReconciler(t, mockClient, nodeIp, &ebpf.MockBpfClient{})
 
 		policyEndpoint := getPolicyEndpoint("allow-all-egress", "my-namespace", []policyendpoint.PodEndpoint{p1N1, p2N1})
 
@@ -70,7 +70,7 @@ func TestPolicyEndpointReconcile(t *testing.T) {
 			},
 		).AnyTimes()
 
-		_, err := policyEndpointReconciler.Reconcile(context.TODO(), peRequestOf(&policyEndpoint))
+		err := policyEndpointReconciler.reconcileAndProgram(context.TODO(), peRequestOf(&policyEndpoint))
 
 		assert.Nil(t, err)
 		val, ok := policyEndpointReconciler.networkPolicyToPodIdentifierMap.Load(utils.GetNetworkPolicyIdentifier("allow-all-egress", "my-namespace"))
@@ -81,14 +81,12 @@ func TestPolicyEndpointReconcile(t *testing.T) {
 		assert.True(t, ok)
 		assert.Contains(t, val.([]utils.PolicyEndpointRef), utils.PolicyEndpointRef{Name: "allow-all-egress-abcd", Parent: "allow-all-egress"})
 
-		val, ok = policyEndpointReconciler.policyEndpointSelectorMap.Load(peRequestOf(&policyEndpoint))
-		assert.True(t, ok)
-		assert.Equal(t, 2, len(val.([]npatypes.Pod)))
+		assert.Len(t, policyEndpointReconciler.localPods("my-namespace", "allow-all-egress"), 2)
 	})
 
 	t.Run("Reconcile for Create and Delete PE", func(t *testing.T) {
 		mockClient := mock_client.NewMockClient(ctrl)
-		policyEndpointReconciler := NewPolicyEndpointsReconciler(mockClient, nodeIp, &ebpf.MockBpfClient{}, false)
+		policyEndpointReconciler := newTestPolicyEndpointsReconciler(t, mockClient, nodeIp, &ebpf.MockBpfClient{})
 
 		policyEndpoint := getPolicyEndpoint("allow-all-egress", "my-namespace", []policyendpoint.PodEndpoint{p1N1, p2N1})
 
@@ -100,7 +98,7 @@ func TestPolicyEndpointReconcile(t *testing.T) {
 				*currentPE = policyEndpoint
 				return nil
 			},
-		).MaxTimes(3)
+		).MaxTimes(2)
 
 		mockClient.EXPECT().List(gomock.Any(), gomock.AssignableToTypeOf(&policyendpoint.PolicyEndpointList{}), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, list *policyendpoint.PolicyEndpointList, opts ...client.ListOption) error {
@@ -111,7 +109,7 @@ func TestPolicyEndpointReconcile(t *testing.T) {
 			},
 		).MaxTimes(1)
 
-		_, err := policyEndpointReconciler.Reconcile(context.TODO(), peRequestOf(&policyEndpoint))
+		err := policyEndpointReconciler.reconcileAndProgram(context.TODO(), peRequestOf(&policyEndpoint))
 
 		assert.Nil(t, err)
 		val, ok := policyEndpointReconciler.networkPolicyToPodIdentifierMap.Load(utils.GetNetworkPolicyIdentifier("allow-all-egress", "my-namespace"))
@@ -122,9 +120,7 @@ func TestPolicyEndpointReconcile(t *testing.T) {
 		assert.True(t, ok)
 		assert.Contains(t, val.([]utils.PolicyEndpointRef), utils.PolicyEndpointRef{Name: "allow-all-egress-abcd", Parent: "allow-all-egress"})
 
-		val, ok = policyEndpointReconciler.policyEndpointSelectorMap.Load(peRequestOf(&policyEndpoint))
-		assert.True(t, ok)
-		assert.Equal(t, 2, len(val.([]npatypes.Pod)))
+		assert.Len(t, policyEndpointReconciler.localPods("my-namespace", "allow-all-egress"), 2)
 
 		mockClient.EXPECT().Get(gomock.Any(), types.NamespacedName{
 			Name:      policyEndpoint.GetName(),
@@ -142,11 +138,11 @@ func TestPolicyEndpointReconcile(t *testing.T) {
 			},
 		).AnyTimes()
 
-		_, err = policyEndpointReconciler.Reconcile(context.TODO(), peRequestOf(&policyEndpoint))
+		err = policyEndpointReconciler.reconcileAndProgram(context.TODO(), peRequestOf(&policyEndpoint))
 		assert.Nil(t, err)
 		assert.Equal(t, 0, sizeOfSyncMap(&policyEndpointReconciler.networkPolicyToPodIdentifierMap))
 		assert.Equal(t, 0, sizeOfSyncMap(&policyEndpointReconciler.podIdentifierToPolicyEndpointMap))
-		assert.Equal(t, 0, sizeOfSyncMap(&policyEndpointReconciler.policyEndpointSelectorMap))
+		assert.Equal(t, 0, sizeOfSyncMap(&policyEndpointReconciler.networkPolicyToLocalPodsMap))
 
 	})
 }
@@ -218,7 +214,7 @@ func TestPolicyEndpointNonLocalPodIdentifierChurn(t *testing.T) {
 	stableRemoteIdentifier := utils.GetPodIdentifier(stableRemotePod.Name, stableRemotePod.Namespace)
 
 	mockClient := mock_client.NewMockClient(ctrl)
-	r := NewPolicyEndpointsReconciler(mockClient, nodeIp, &ebpf.MockBpfClient{}, false)
+	r := newTestPolicyEndpointsReconciler(t, mockClient, nodeIp, &ebpf.MockBpfClient{})
 
 	// currentPE holds the PE the mock returns; each churn round rewrites its
 	// PodSelectorEndpoints to swap in a freshly-named non-local Job pod.
@@ -251,7 +247,7 @@ func TestPolicyEndpointNonLocalPodIdentifierChurn(t *testing.T) {
 		currentPE = getPolicyEndpoint("allow-all-egress", namespace,
 			[]policyendpoint.PodEndpoint{localPod, stableRemotePod, churnPod})
 
-		_, err := r.Reconcile(context.TODO(), peRequestOf(&currentPE))
+		err := r.reconcileAndProgram(context.TODO(), peRequestOf(&currentPE))
 		assert.Nil(t, err)
 	}
 
@@ -291,7 +287,7 @@ func TestPolicyEndpointReconcile_StaleDeletedPodDoesNotBlockLiveProgramming(t *t
 	defer ctrl.Finish()
 	mockClient := mock_client.NewMockClient(ctrl)
 	mockBpf := &ebpf.MockBpfClient{PodIdentifiersWithoutBPFContext: map[string]bool{deletedIdentifier: true}}
-	r := NewPolicyEndpointsReconciler(mockClient, nodeIP, mockBpf, false)
+	r := newTestPolicyEndpointsReconciler(t, mockClient, nodeIP, mockBpf)
 
 	currentPE := getPolicyEndpoint(policyName, namespace, []policyendpoint.PodEndpoint{deletedEndpoint})
 	mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
@@ -308,12 +304,12 @@ func TestPolicyEndpointReconcile_StaleDeletedPodDoesNotBlockLiveProgramming(t *t
 	).AnyTimes()
 
 	req := peRequestOf(&currentPE)
-	_, err := r.Reconcile(context.Background(), req)
+	err := r.reconcileAndProgram(context.Background(), req)
 	assert.NoError(t, err)
 
 	mockBpf.CallLog = nil
 	currentPE = getPolicyEndpoint(policyName, namespace, []policyendpoint.PodEndpoint{liveEndpoint})
-	_, err = r.Reconcile(context.Background(), req)
+	err = r.reconcileAndProgram(context.Background(), req)
 	assert.NoError(t, err, "a torn-down stale pod must not fail cleanup or block live programming")
 
 	_, found := r.podIdentifierToPolicyEndpointMap.Load(deletedIdentifier)
@@ -339,7 +335,7 @@ func TestPolicyEndpointReconcile_LiveDeselectionPurgesMapsAndRestoresBaseline(t 
 	defer ctrl.Finish()
 	mockClient := mock_client.NewMockClient(ctrl)
 	mockBpf := &ebpf.MockBpfClient{}
-	r := NewPolicyEndpointsReconciler(mockClient, nodeIP, mockBpf, false)
+	r := newTestPolicyEndpointsReconciler(t, mockClient, nodeIP, mockBpf)
 
 	currentPE := getPolicyEndpoint(policyName, namespace, []policyendpoint.PodEndpoint{previousEndpoint})
 	mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
@@ -356,16 +352,16 @@ func TestPolicyEndpointReconcile_LiveDeselectionPurgesMapsAndRestoresBaseline(t 
 	).AnyTimes()
 
 	req := peRequestOf(&currentPE)
-	_, err := r.Reconcile(context.Background(), req)
+	err := r.reconcileAndProgram(context.Background(), req)
 	assert.NoError(t, err)
 
 	mockBpf.CallLog = nil
 	currentPE = getPolicyEndpoint(policyName, namespace, nil)
-	_, err = r.Reconcile(context.Background(), req)
+	err = r.reconcileAndProgram(context.Background(), req)
 	assert.NoError(t, err)
 	assert.Equal(t, 0, sizeOfSyncMap(&r.podIdentifierToPolicyEndpointMap))
 	assert.Equal(t, 0, sizeOfSyncMap(&r.networkPolicyToPodIdentifierMap))
-	assert.Equal(t, 0, sizeOfSyncMap(&r.policyEndpointSelectorMap))
+	assert.Equal(t, 0, sizeOfSyncMap(&r.networkPolicyToLocalPodsMap))
 	assert.Contains(t, mockBpf.CallLog, "UpdateEbpfMaps", "the still-live deselected pod must have its rules cleared")
 	assert.Contains(t, mockBpf.CallLog, "UpdatePodStateEbpfMaps", "the still-live deselected pod must be restored to baseline")
 }
@@ -388,7 +384,7 @@ func TestPolicyEndpointReconcile_DeletingOneNPKeepsOtherNPMappings(t *testing.T)
 	defer ctrl.Finish()
 	mockClient := mock_client.NewMockClient(ctrl)
 	mockBpf := &ebpf.MockBpfClient{}
-	r := NewPolicyEndpointsReconciler(mockClient, nodeIP, mockBpf, false)
+	r := newTestPolicyEndpointsReconciler(t, mockClient, nodeIP, mockBpf)
 
 	mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(ctx context.Context, key types.NamespacedName, pe *policyendpoint.PolicyEndpoint, opts ...client.GetOption) error {
@@ -414,9 +410,9 @@ func TestPolicyEndpointReconcile_DeletingOneNPKeepsOtherNPMappings(t *testing.T)
 	r.podIdentifierToPolicyEndpointMap.Store(podIdentifier, []utils.PolicyEndpointRef{
 		{Name: deletedPEName, Parent: deletedPolicy}, {Name: survivingPE.Name, Parent: survivingPolicy}})
 	r.networkPolicyToPodIdentifierMap.Store(utils.GetNetworkPolicyIdentifier(deletedPolicy, namespace), []string{podIdentifier})
-	r.policyEndpointSelectorMap.Store(deletedReq, []npatypes.Pod{targetPod})
+	seedPolicyLocalPods(r, mockBpf, namespace, deletedPolicy, []npatypes.Pod{targetPod})
 
-	_, err := r.Reconcile(context.Background(), deletedReq)
+	err := r.reconcileAndProgram(context.Background(), deletedReq)
 	assert.NoError(t, err)
 
 	mappedPEs, found := r.podIdentifierToPolicyEndpointMap.Load(podIdentifier)
@@ -424,8 +420,8 @@ func TestPolicyEndpointReconcile_DeletingOneNPKeepsOtherNPMappings(t *testing.T)
 	assert.Equal(t, refsOf(survivingPolicy, survivingPE.Name), mappedPEs.([]utils.PolicyEndpointRef))
 	_, found = r.networkPolicyToPodIdentifierMap.Load(utils.GetNetworkPolicyIdentifier(deletedPolicy, namespace))
 	assert.False(t, found, "the deleted policy's MAP3 snapshot must be removed")
-	_, found = r.policyEndpointSelectorMap.Load(deletedReq)
-	assert.False(t, found, "the deleted PE's MAP2 entry must be removed")
+	_, found = r.networkPolicyToLocalPodsMap.Load(utils.GetNetworkPolicyIdentifier(deletedPolicy, namespace))
+	assert.False(t, found, "the deleted policy's local pods must be forgotten")
 	assert.Contains(t, mockBpf.CallLog, "UpdateEbpfMaps", "cleanup must reapply the surviving policy's rules")
 	assert.Contains(t, mockBpf.LastIngressRules, fwrp.EbpfFirewallRules{IPCidr: "10.0.0.0/8"})
 }
@@ -451,11 +447,9 @@ func TestPolicyEndpointReconcile_DeletingShardReconcilesSameParentMappings(t *te
 		wantBaselineRestore   bool
 	}{
 		{
-			// The identifier stays selected via the surviving shard, so it never goes stale
-			// and deriveTargetPodsForParentNP's purge never visits it. The per-pod scrub at
-			// the end of cleanUpPolicyEndpoint is what reclaims the deleted shard's name
-			// here: it matches resourceName exactly, off the delete event, and runs over the
-			// selector map's full prior pod set rather than only the deselected pods.
+			// The identifier stays selected via the surviving shard, so it never goes stale.
+			// Setting the parent's entries to its live shards is what reclaims the deleted
+			// shard's name here.
 			name:                  "surviving shard still selects identifier reclaims deleted shard name",
 			survivingPodEndpoints: []policyendpoint.PodEndpoint{podEndpoint},
 			wantMAP1:              []string{survivingPEName},
@@ -476,7 +470,7 @@ func TestPolicyEndpointReconcile_DeletingShardReconcilesSameParentMappings(t *te
 
 			mockClient := mock_client.NewMockClient(ctrl)
 			mockBpf := &ebpf.MockBpfClient{}
-			r := NewPolicyEndpointsReconciler(mockClient, nodeIP, mockBpf, false)
+			r := newTestPolicyEndpointsReconciler(t, mockClient, nodeIP, mockBpf)
 			survivingPE := getPolicyEndpoint(policyName, namespace, tt.survivingPodEndpoints)
 			survivingPE.Name = survivingPEName
 
@@ -503,9 +497,9 @@ func TestPolicyEndpointReconcile_DeletingShardReconcilesSameParentMappings(t *te
 			deletedReq := EndpointRequest{Endpoint: types.NamespacedName{Name: deletedPEName, Namespace: namespace}, Parent: policyName}
 			r.podIdentifierToPolicyEndpointMap.Store(podIdentifier, refsOf(policyName, deletedPEName, survivingPEName))
 			r.networkPolicyToPodIdentifierMap.Store(utils.GetNetworkPolicyIdentifier(policyName, namespace), []string{podIdentifier})
-			r.policyEndpointSelectorMap.Store(deletedReq, []npatypes.Pod{targetPod})
+			seedPolicyLocalPods(r, mockBpf, namespace, policyName, []npatypes.Pod{targetPod})
 
-			_, err := r.Reconcile(context.Background(), deletedReq)
+			err := r.reconcileAndProgram(context.Background(), deletedReq)
 			assert.NoError(t, err)
 
 			mappedPEs, found := r.podIdentifierToPolicyEndpointMap.Load(podIdentifier)
@@ -526,7 +520,7 @@ func TestPolicyEndpointReconcile_DeletingShardReconcilesSameParentMappings(t *te
 	}
 }
 
-func TestDeriveTargetPodsForParentNP_StaleIdentifierIsPurgedAndSelectedForCleanup(t *testing.T) {
+func TestReconcileNetworkPolicy_StaleIdentifierIsPurgedAndQueued(t *testing.T) {
 	const (
 		namespace  = "my-namespace"
 		nodeIP     = "1.1.1.1"
@@ -539,19 +533,15 @@ func TestDeriveTargetPodsForParentNP_StaleIdentifierIsPurgedAndSelectedForCleanu
 		Name:      "deployment1rs-1",
 		Namespace: namespace,
 	}
-	previousTarget := npatypes.Pod{
-		NamespacedName: types.NamespacedName{Name: previousEndpoint.Name, Namespace: namespace},
-		PodIP:          previousEndpoint.PodIP,
-	}
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
 	mockClient := mock_client.NewMockClient(ctrl)
-	r := NewPolicyEndpointsReconciler(mockClient, nodeIP, &ebpf.MockBpfClient{}, false)
+	r := newTestPolicyEndpointsReconciler(t, mockClient, nodeIP, &ebpf.MockBpfClient{})
 
-	// The first reconcile records the prior local target in MAP2 and its identifier in
-	// MAP1/MAP3. The current PE then stops selecting that pod.
+	// The first reconcile records the local pod and its identifier. The current PE then
+	// stops selecting that pod.
 	currentPE := getPolicyEndpoint(policyName, namespace, []policyendpoint.PodEndpoint{previousEndpoint})
 	mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(ctx context.Context, key types.NamespacedName, pe *policyendpoint.PolicyEndpoint, opts ...client.GetOption) error {
@@ -566,7 +556,7 @@ func TestDeriveTargetPodsForParentNP_StaleIdentifierIsPurgedAndSelectedForCleanu
 		},
 	).AnyTimes()
 
-	_, err := r.Reconcile(context.Background(), peRequestOf(&currentPE))
+	err := r.reconcileAndProgram(context.Background(), peRequestOf(&currentPE))
 	assert.NoError(t, err)
 
 	previousIdentifier := utils.GetPodIdentifier(previousEndpoint.Name, namespace)
@@ -576,17 +566,13 @@ func TestDeriveTargetPodsForParentNP_StaleIdentifierIsPurgedAndSelectedForCleanu
 	assert.True(t, tracked, "the initial reconcile must record the identifier in MAP3")
 
 	currentPE = getPolicyEndpoint(policyName, namespace, nil)
-	targetPods, podIdentifiers, podsToBeCleanedUp, parentPEList, clusterWidePodIdentifiers, err := r.deriveTargetPodsForParentNP(
-		context.Background(), policyName, namespace, currentPE.Name)
+	queued, err := r.reconcileNetworkPolicy(context.Background(), namespace, policyName)
 	assert.NoError(t, err)
-	assert.Empty(t, targetPods)
-	assert.Empty(t, podIdentifiers)
-	assert.Equal(t, []npatypes.Pod{previousTarget}, podsToBeCleanedUp)
-	assert.Equal(t, []string{currentPE.Name}, parentPEList)
-	assert.Empty(t, clusterWidePodIdentifiers)
+	assert.Equal(t, []string{previousIdentifier}, queued, "the deselected local pod's identifier must be queued")
+	assert.Empty(t, r.localIdentifiers(namespace, policyName))
 
 	_, tracked = r.podIdentifierToPolicyEndpointMap.Load(previousIdentifier)
-	assert.False(t, tracked, "the stale identifier must be removed from MAP1 before cleanup")
+	assert.False(t, tracked, "the stale identifier must be removed from MAP1 before it is programmed")
 }
 
 func TestSameNamedNetworkPoliciesInDifferentNamespacesRemainIndependent(t *testing.T) {
@@ -619,7 +605,7 @@ func TestSameNamedNetworkPoliciesInDifferentNamespacesRemainIndependent(t *testi
 	defer ctrl.Finish()
 
 	mockClient := mock_client.NewMockClient(ctrl)
-	r := NewPolicyEndpointsReconciler(mockClient, nodeIP, &ebpf.MockBpfClient{}, false)
+	r := newTestPolicyEndpointsReconciler(t, mockClient, nodeIP, &ebpf.MockBpfClient{})
 
 	mockClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(ctx context.Context, key types.NamespacedName, currentPE *policyendpoint.PolicyEndpoint, opts ...client.GetOption) error {
@@ -651,7 +637,7 @@ func TestSameNamedNetworkPoliciesInDifferentNamespacesRemainIndependent(t *testi
 	).AnyTimes()
 
 	for _, pe := range []policyendpoint.PolicyEndpoint{policyEndpointA, policyEndpointB} {
-		_, err := r.Reconcile(context.Background(), peRequestOf(&pe))
+		err := r.reconcileAndProgram(context.Background(), peRequestOf(&pe))
 		assert.NoError(t, err)
 	}
 
@@ -680,7 +666,7 @@ func TestSameNamedNetworkPoliciesInDifferentNamespacesRemainIndependent(t *testi
 	assert.Equal(t, 2, sizeOfSyncMap(&r.podIdentifierToPolicyEndpointMap))
 }
 
-func TestDeriveIngressAndEgressFirewallRules(t *testing.T) {
+func TestDeriveFirewallRules(t *testing.T) {
 	protocolTCP := corev1.ProtocolTCP
 	protocolUDP := corev1.ProtocolUDP
 	var port80 int32 = 80
@@ -990,7 +976,7 @@ func TestDeriveIngressAndEgressFirewallRules(t *testing.T) {
 		defer ctrl.Finish()
 
 		mockClient := mock_client.NewMockClient(ctrl)
-		policyEndpointReconciler := NewPolicyEndpointsReconciler(mockClient, "", nil, false)
+		policyEndpointReconciler := newTestPolicyEndpointsReconciler(t, mockClient, "", nil)
 		parent := ""
 		for _, call := range tt.policyendpointGetCall {
 			if call.pe != nil {
@@ -1012,8 +998,8 @@ func TestDeriveIngressAndEgressFirewallRules(t *testing.T) {
 		}
 
 		t.Run(tt.name, func(t *testing.T) {
-			gotIngressRules, gotEgressRules, gotIsIngressIsolated, gotIsEgressIsolated, gotError := policyEndpointReconciler.deriveIngressAndEgressFirewallRules(context.Background(),
-				tt.podIdentifier, tt.resourceNamespace, tt.policyEndpointName, false)
+			gotIngressRules, gotEgressRules, gotIsIngressIsolated, gotIsEgressIsolated, gotError := policyEndpointReconciler.identifierFirewallRulesIn(context.Background(),
+				tt.podIdentifier, tt.resourceNamespace)
 			assert.Equal(t, tt.want.ingressRules, gotIngressRules)
 			assert.Equal(t, tt.want.egressRules, gotEgressRules)
 			assert.Equal(t, tt.want.isIngressIsolated, gotIsIngressIsolated)
@@ -1023,7 +1009,7 @@ func TestDeriveIngressAndEgressFirewallRules(t *testing.T) {
 	}
 }
 
-func TestDeriveTargetPods(t *testing.T) {
+func TestSelectedPods(t *testing.T) {
 	type want struct {
 		activePods        []npatypes.Pod
 		podsToBeCleanedUp []npatypes.Pod
@@ -1092,13 +1078,6 @@ func TestDeriveTargetPods(t *testing.T) {
 					Namespace: "bar",
 				},
 			},
-		},
-	}
-
-	samplePods := []types.NamespacedName{
-		{
-			Name:      "foo1",
-			Namespace: "bar",
 		},
 	}
 
@@ -1178,8 +1157,7 @@ func TestDeriveTargetPods(t *testing.T) {
 		name           string
 		policyendpoint policyendpoint.PolicyEndpoint
 		parentPEList   []string
-		currentPods    []types.NamespacedName //Current set of active pods against this policy
-		nodeIP         string                 //Default: 1.1.1.1
+		nodeIP         string //Default: 1.1.1.1
 		want           want
 	}{
 		{
@@ -1207,7 +1185,6 @@ func TestDeriveTargetPods(t *testing.T) {
 			name:           "Derive Old pods to be cleaned up",
 			policyendpoint: policyEndpointUpdate,
 			parentPEList:   []string{policyEndpointUpdate.Name},
-			currentPods:    samplePods,
 			want: want{
 				activePods: []npatypes.Pod{
 					{
@@ -1276,66 +1253,13 @@ func TestDeriveTargetPods(t *testing.T) {
 			policyEndpointReconciler.nodeIP = "1.1.1.1"
 		}
 
-		if tt.currentPods != nil {
-			policyEndpointReconciler.policyEndpointSelectorMap.Store(peRequestOf(&tt.policyendpoint), tt.currentPods)
-		}
-
 		t.Run(tt.name, func(t *testing.T) {
-			gotActivePods, _, _ := policyEndpointReconciler.deriveTargetPods(context.Background(),
-				&tt.policyendpoint, tt.policyendpoint.Spec.PolicyRef.Name, tt.parentPEList)
-			assert.Equal(t, tt.want.activePods, gotActivePods)
-		})
-	}
-}
-
-func TestAddCatchAllEntry(t *testing.T) {
-	protocolTCP := corev1.ProtocolTCP
-	var port80 int32 = 80
-
-	sampleFirewallRules := []fwrp.EbpfFirewallRules{
-		{
-			IPCidr: "1.1.1.1/32",
-			L4Info: []policyendpoint.Port{
-				{
-					Protocol: &protocolTCP,
-					Port:     &port80,
-				},
-			},
-		},
-	}
-
-	catchAllFirewallRule := fwrp.EbpfFirewallRules{
-		IPCidr: "0.0.0.0/0",
-	}
-
-	var sampleFirewallRulesWithCatchAllEntry []fwrp.EbpfFirewallRules
-	sampleFirewallRulesWithCatchAllEntry = append(sampleFirewallRulesWithCatchAllEntry, sampleFirewallRules...)
-	sampleFirewallRulesWithCatchAllEntry = append(sampleFirewallRulesWithCatchAllEntry, catchAllFirewallRule)
-
-	tests := []struct {
-		name          string
-		firewallRules []fwrp.EbpfFirewallRules
-		want          []fwrp.EbpfFirewallRules
-	}{
-		{
-			name:          "Append Catch All Entry",
-			firewallRules: sampleFirewallRules,
-			want:          sampleFirewallRulesWithCatchAllEntry,
-		},
-	}
-
-	for _, tt := range tests {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		mockClient := mock_client.NewMockClient(ctrl)
-		policyEndpointReconciler := PolicyEndpointsReconciler{
-			k8sClient: mockClient,
-		}
-
-		t.Run(tt.name, func(t *testing.T) {
-			policyEndpointReconciler.addCatchAllEntry(&tt.firewallRules)
-			assert.Equal(t, tt.want, sampleFirewallRulesWithCatchAllEntry)
+			_, localPods := policyEndpointReconciler.selectedPods([]policyendpoint.PolicyEndpoint{tt.policyendpoint})
+			var gotActivePods []npatypes.Pod
+			for _, pods := range localPods {
+				gotActivePods = append(gotActivePods, pods...)
+			}
+			assert.ElementsMatch(t, tt.want.activePods, gotActivePods)
 		})
 	}
 }
@@ -1491,7 +1415,7 @@ func TestArePoliciesAvailableInLocalCache(t *testing.T) {
 		defer ctrl.Finish()
 
 		mockClient := mock_client.NewMockClient(ctrl)
-		policyEndpointReconciler := NewPolicyEndpointsReconciler(mockClient, "", nil, false)
+		policyEndpointReconciler := newTestPolicyEndpointsReconciler(t, mockClient, "", nil)
 		policyEndpointReconciler.podIdentifierToPolicyEndpointMap.Store(tt.podIdentifier, refsOf("np", tt.policyEndpointName...))
 
 		t.Run(tt.name, func(t *testing.T) {
@@ -1513,10 +1437,10 @@ func TestDeriveFireWallRulesPerPodIdentifier(t *testing.T) {
 	}
 
 	type want struct {
-		ingressRules      []fwrp.EbpfFirewallRules
-		egressRules       []fwrp.EbpfFirewallRules
-		isIngressIsolated bool
-		isEgressIsolated  bool
+		ingressRules []fwrp.EbpfFirewallRules
+		egressRules  []fwrp.EbpfFirewallRules
+		ingressState int
+		egressState  int
 	}
 
 	ingressAndEgressPolicy := policyendpoint.PolicyEndpoint{
@@ -1613,6 +1537,31 @@ func TestDeriveFireWallRulesPerPodIdentifier(t *testing.T) {
 		},
 	}
 
+	// ingressOnlyNP simulates policyTypes: [Ingress] only — isEgressIsolated = false,
+	// which is the condition that triggered the Baseline bypass bug.
+	ingressOnlyNP := policyendpoint.PolicyEndpoint{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "bar"},
+		Spec: policyendpoint.PolicyEndpointSpec{
+			PodSelector:  &metav1.LabelSelector{},
+			PolicyRef:    policyendpoint.PolicyReference{Name: "foo", Namespace: "bar"},
+			PodIsolation: []networking.PolicyType{networking.PolicyTypeIngress},
+			Ingress: []policyendpoint.EndpointInfo{
+				{CIDR: "1.1.1.1/32", Ports: []policyendpoint.Port{{Port: &port80, Protocol: &protocolTCP}}},
+			},
+		},
+	}
+	egressOnlyNP := policyendpoint.PolicyEndpoint{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "bar"},
+		Spec: policyendpoint.PolicyEndpointSpec{
+			PodSelector:  &metav1.LabelSelector{},
+			PolicyRef:    policyendpoint.PolicyReference{Name: "foo", Namespace: "bar"},
+			PodIsolation: []networking.PolicyType{networking.PolicyTypeEgress},
+			Egress: []policyendpoint.EndpointInfo{
+				{CIDR: "2.2.2.2/32", Ports: []policyendpoint.Port{{Port: &port80, Protocol: &protocolUDP}}},
+			},
+		},
+	}
+
 	tests := []struct {
 		name                  string
 		podIdentifier         string
@@ -1659,8 +1608,8 @@ func TestDeriveFireWallRulesPerPodIdentifier(t *testing.T) {
 						},
 					},
 				},
-				isIngressIsolated: false,
-				isEgressIsolated:  false,
+				ingressState: ebpf.POLICIES_APPLIED,
+				egressState:  ebpf.POLICIES_APPLIED,
 			},
 			wantErr: nil,
 		},
@@ -1671,31 +1620,23 @@ func TestDeriveFireWallRulesPerPodIdentifier(t *testing.T) {
 			policyEndpointName: "foo",
 			policyendpointGetCall: []policyendpointGetCall{
 				{
-					peRef: types.NamespacedName{
-						Name:      "foo",
-						Namespace: "bar",
-					},
-					pe: &ingressRulesOnlyPolicy,
+					peRef: types.NamespacedName{Name: "foo", Namespace: "bar"},
+					pe:    &ingressRulesOnlyPolicy,
 				},
 			},
 			want: want{
 				ingressRules: []fwrp.EbpfFirewallRules{
 					{
 						IPCidr: "1.1.1.1/32",
-						L4Info: []policyendpoint.Port{
-							{
-								Protocol: &protocolTCP,
-								Port:     &port80,
-							},
-						},
+						L4Info: []policyendpoint.Port{{Protocol: &protocolTCP, Port: &port80}},
 					},
 				},
-				isIngressIsolated: false,
-				isEgressIsolated:  true,
+				// PodIsolation: [Ingress, Egress] — both isolated; both POLICIES_APPLIED.
+				ingressState: ebpf.POLICIES_APPLIED,
+				egressState:  ebpf.POLICIES_APPLIED,
 			},
 			wantErr: nil,
 		},
-
 		{
 			name:               "Egress Only Policy",
 			podIdentifier:      "foo-bar",
@@ -1703,27 +1644,73 @@ func TestDeriveFireWallRulesPerPodIdentifier(t *testing.T) {
 			policyEndpointName: "foo",
 			policyendpointGetCall: []policyendpointGetCall{
 				{
-					peRef: types.NamespacedName{
-						Name:      "foo",
-						Namespace: "bar",
-					},
-					pe: &egressRulesOnlyPolicy,
+					peRef: types.NamespacedName{Name: "foo", Namespace: "bar"},
+					pe:    &egressRulesOnlyPolicy,
 				},
 			},
 			want: want{
 				egressRules: []fwrp.EbpfFirewallRules{
 					{
 						IPCidr: "2.2.2.2/32",
-						L4Info: []policyendpoint.Port{
-							{
-								Protocol: &protocolUDP,
-								Port:     &port80,
-							},
-						},
+						L4Info: []policyendpoint.Port{{Protocol: &protocolUDP, Port: &port80}},
 					},
 				},
-				isIngressIsolated: true,
-				isEgressIsolated:  false,
+				// PodIsolation: [Ingress, Egress] — both isolated; both POLICIES_APPLIED.
+				ingressState: ebpf.POLICIES_APPLIED,
+				egressState:  ebpf.POLICIES_APPLIED,
+			},
+			wantErr: nil,
+		},
+		{
+			// Regression: an ingress-only NP (policyTypes: [Ingress]) must NOT
+			// bypass a Baseline deny-egress CNP. The egress direction gets DEFAULT_ALLOW state
+			// (no catch-all entry) so the eBPF namespace tier returns PASS and the Baseline
+			// tier can still apply its deny.
+			name:               "Ingress-only NP policyTypes:[Ingress] — egress must use DEFAULT_ALLOW not POLICIES_APPLIED",
+			podIdentifier:      "foo-bar",
+			resourceNamespace:  "bar",
+			policyEndpointName: "foo",
+			policyendpointGetCall: []policyendpointGetCall{
+				{
+					peRef: types.NamespacedName{Name: "foo", Namespace: "bar"},
+					pe:    &ingressOnlyNP,
+				},
+			},
+			want: want{
+				ingressRules: []fwrp.EbpfFirewallRules{
+					{
+						IPCidr: "1.1.1.1/32",
+						L4Info: []policyendpoint.Port{{Protocol: &protocolTCP, Port: &port80}},
+					},
+				},
+				egressRules:  nil,
+				ingressState: ebpf.POLICIES_APPLIED,
+				egressState:  ebpf.DEFAULT_ALLOW,
+			},
+			wantErr: nil,
+		},
+		{
+			// Symmetric regression: an egress-only NP must not bypass a Baseline deny-ingress CNP.
+			name:               "Egress-only NP policyTypes:[Egress] — ingress must use DEFAULT_ALLOW not POLICIES_APPLIED",
+			podIdentifier:      "foo-bar",
+			resourceNamespace:  "bar",
+			policyEndpointName: "foo",
+			policyendpointGetCall: []policyendpointGetCall{
+				{
+					peRef: types.NamespacedName{Name: "foo", Namespace: "bar"},
+					pe:    &egressOnlyNP,
+				},
+			},
+			want: want{
+				ingressRules: nil,
+				egressRules: []fwrp.EbpfFirewallRules{
+					{
+						IPCidr: "2.2.2.2/32",
+						L4Info: []policyendpoint.Port{{Protocol: &protocolUDP, Port: &port80}},
+					},
+				},
+				ingressState: ebpf.DEFAULT_ALLOW,
+				egressState:  ebpf.POLICIES_APPLIED,
 			},
 			wantErr: nil,
 		},
@@ -1734,7 +1721,7 @@ func TestDeriveFireWallRulesPerPodIdentifier(t *testing.T) {
 		defer ctrl.Finish()
 
 		mockClient := mock_client.NewMockClient(ctrl)
-		policyEndpointReconciler := NewPolicyEndpointsReconciler(mockClient, "", nil, false)
+		policyEndpointReconciler := newTestPolicyEndpointsReconciler(t, mockClient, "", nil)
 		parent := ""
 		for _, call := range tt.policyendpointGetCall {
 			if call.pe != nil {
@@ -1756,9 +1743,11 @@ func TestDeriveFireWallRulesPerPodIdentifier(t *testing.T) {
 		}
 
 		t.Run(tt.name, func(t *testing.T) {
-			gotIngressRules, gotEgressRules, gotError := policyEndpointReconciler.DeriveFireWallRulesPerPodIdentifier(tt.podIdentifier, tt.resourceNamespace)
+			gotIngressRules, gotEgressRules, gotIngressState, gotEgressState, gotError := policyEndpointReconciler.DeriveFireWallRulesPerPodIdentifier(tt.podIdentifier, tt.resourceNamespace)
 			assert.Equal(t, tt.want.ingressRules, gotIngressRules)
 			assert.Equal(t, tt.want.egressRules, gotEgressRules)
+			assert.Equal(t, tt.want.ingressState, gotIngressState)
+			assert.Equal(t, tt.want.egressState, gotEgressState)
 			assert.Equal(t, tt.wantErr, gotError)
 		})
 	}
@@ -1780,6 +1769,7 @@ func runFailClosedTable(t *testing.T, tests []failClosedTestCase, invoke func(mo
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mock := &ebpf.MockBpfClient{
+				AllIdentifiersHaveBPFContext:          true,
 				UpdatePodStateEbpfMapsErr:             tt.podStateErr,
 				CreatePodStateEbpfEntryIfNotExistsErr: tt.createEntryErr,
 			}
@@ -1806,10 +1796,13 @@ func TestUpdateeBPFMaps_FailClosed(t *testing.T) {
 
 	tests := []failClosedTestCase{
 		{
-			name:       "rule-map failure short-circuits before pod-state",
+			// Both directions are meant to be enforced, so the failure pins both to
+			// POLICIES_APPLIED (one call), seeds the cluster-policy key so the dataplane
+			// does not drop as ERROR_TIER, and still surfaces the error.
+			name:       "rule-map failure pins POLICIES_APPLIED and surfaces",
 			ruleMapErr: ruleMapErr,
 			wantErr:    ruleMapErr,
-			wantCalls:  []string{"UpdateEbpfMaps"},
+			wantCalls:  []string{"UpdateEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"},
 		},
 		{
 			name:        "pod-state failure surfaces",
@@ -1821,10 +1814,12 @@ func TestUpdateeBPFMaps_FailClosed(t *testing.T) {
 			name:           "createIfNotExists seed failure surfaces",
 			createEntryErr: createEntryErr,
 			wantErr:        createEntryErr,
-			wantCalls:      []string{"UpdateEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"},
+			// Equal states: single UpdatePodStateEbpfMaps call.
+			wantCalls: []string{"UpdateEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"},
 		},
 		{
-			name:      "happy path returns nil and runs the full sequence",
+			name: "happy path returns nil and runs the full sequence",
+			// Equal states: single UpdatePodStateEbpfMaps call.
 			wantCalls: []string{"UpdateEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"},
 		},
 	}
@@ -1832,7 +1827,63 @@ func TestUpdateeBPFMaps_FailClosed(t *testing.T) {
 	runFailClosedTable(t, tests, func(mock *ebpf.MockBpfClient, tt failClosedTestCase) error {
 		mock.UpdateEbpfMapsErr = tt.ruleMapErr
 		r := &PolicyEndpointsReconciler{ebpfClient: mock}
-		return r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.POLICIES_APPLIED)
+		return r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.POLICIES_APPLIED, ebpf.POLICIES_APPLIED)
+	})
+
+	// Asymmetric states (ingress-only NP): two separate UpdatePodStateEbpfMaps calls, after the
+	// rule refresh.
+	t.Run("asymmetric states use two pod-state calls", func(t *testing.T) {
+		mock := &ebpf.MockBpfClient{AllIdentifiersHaveBPFContext: true}
+		r := &PolicyEndpointsReconciler{ebpfClient: mock}
+		err := r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.POLICIES_APPLIED, ebpf.DEFAULT_ALLOW)
+		assert.NoError(t, err)
+		assert.Equal(t,
+			[]string{"UpdateEbpfMaps", "UpdatePodStateEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"},
+			mock.CallLog)
+		assert.Equal(t, ebpf.POLICIES_APPLIED, mock.LastIngressPodState)
+		assert.Equal(t, ebpf.DEFAULT_ALLOW, mock.LastEgressPodState)
+	})
+
+	// A failed rule refresh may leave a partial rule set in the map. The direction that is
+	// meant to be enforced is pinned to POLICIES_APPLIED so lookup misses deny until the
+	// requeue succeeds; the direction without rules is not written.
+	t.Run("rule-map failure pins only the enforced direction", func(t *testing.T) {
+		mock := &ebpf.MockBpfClient{AllIdentifiersHaveBPFContext: true, UpdateEbpfMapsErr: ruleMapErr}
+		r := &PolicyEndpointsReconciler{ebpfClient: mock}
+		err := r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.DEFAULT_ALLOW, ebpf.POLICIES_APPLIED)
+		assert.ErrorIs(t, err, ruleMapErr)
+		assert.Equal(t, []string{"UpdateEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"}, mock.CallLog)
+		k := ebpf.PodStateKey{PodIdentifier: "test-pod-id", MapKey: ebpf.POD_STATE_MAP_KEY}
+		assert.NotContains(t, mock.IngressPodStateByIdentifier, k, "the direction without rules is left as it was")
+		assert.Equal(t, ebpf.POLICIES_APPLIED, mock.EgressPodStateByIdentifier[k], "the enforced direction fails closed")
+	})
+
+	// No direction to pin, but the cluster-policy key is still seeded so a pod whose programs
+	// this reconcile attached is not left dropping everything as ERROR_TIER.
+	t.Run("rule-map failure with no enforced direction writes no pod_state", func(t *testing.T) {
+		mock := &ebpf.MockBpfClient{AllIdentifiersHaveBPFContext: true, UpdateEbpfMapsErr: ruleMapErr}
+		r := &PolicyEndpointsReconciler{ebpfClient: mock}
+		err := r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.DEFAULT_ALLOW, ebpf.DEFAULT_ALLOW)
+		assert.ErrorIs(t, err, ruleMapErr)
+		assert.Equal(t, []string{"UpdateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"}, mock.CallLog)
+	})
+
+	t.Run("pin failure is joined with the refresh error", func(t *testing.T) {
+		pinErr := errors.New("pin failed")
+		mock := &ebpf.MockBpfClient{AllIdentifiersHaveBPFContext: true, UpdateEbpfMapsErr: ruleMapErr, UpdatePodStateEbpfMapsErr: pinErr}
+		r := &PolicyEndpointsReconciler{ebpfClient: mock}
+		err := r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.POLICIES_APPLIED, ebpf.POLICIES_APPLIED)
+		assert.ErrorIs(t, err, ruleMapErr)
+		assert.ErrorIs(t, err, pinErr)
+	})
+
+	t.Run("cluster-key seed failure on the pin path is joined with the refresh error", func(t *testing.T) {
+		seedErr := errors.New("seed failed")
+		mock := &ebpf.MockBpfClient{AllIdentifiersHaveBPFContext: true, UpdateEbpfMapsErr: ruleMapErr, CreatePodStateEbpfEntryIfNotExistsErr: seedErr}
+		r := &PolicyEndpointsReconciler{ebpfClient: mock}
+		err := r.updateeBPFMaps("test-pod-id", nil, nil, ebpf.POLICIES_APPLIED, ebpf.POLICIES_APPLIED)
+		assert.ErrorIs(t, err, ruleMapErr)
+		assert.ErrorIs(t, err, seedErr)
 	})
 }
 
@@ -1862,10 +1913,12 @@ func TestUpdateClusterPolicyBPFMaps_FailClosed(t *testing.T) {
 			name:           "createIfNotExists seed failure surfaces",
 			createEntryErr: createEntryErr,
 			wantErr:        createEntryErr,
-			wantCalls:      []string{"UpdateClusterPolicyEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"},
+			// Equal states (both DEFAULT_ALLOW): single UpdatePodStateEbpfMaps call.
+			wantCalls: []string{"UpdateClusterPolicyEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"},
 		},
 		{
-			name:      "happy path returns nil and runs the full sequence",
+			name: "happy path returns nil and runs the full sequence",
+			// Equal states (both DEFAULT_ALLOW): single UpdatePodStateEbpfMaps call.
 			wantCalls: []string{"UpdateClusterPolicyEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"},
 		},
 	}
@@ -1875,19 +1928,31 @@ func TestUpdateClusterPolicyBPFMaps_FailClosed(t *testing.T) {
 		r := &ClusterPolicyEndpointsReconciler{ebpfClient: mock}
 		return r.updateClusterPolicyBPFMaps("test-pod-id", nil, nil)
 	})
+
+	// Asymmetric states (ingress-only Admin CNP): two separate UpdatePodStateEbpfMaps calls.
+	t.Run("asymmetric states use two cp pod-state calls", func(t *testing.T) {
+		mock := &ebpf.MockBpfClient{AllIdentifiersHaveBPFContext: true}
+		r := &ClusterPolicyEndpointsReconciler{ebpfClient: mock}
+		ingressRules := []fwrp.EbpfFirewallRules{{IPCidr: "192.168.1.0/24"}}
+		err := r.updateClusterPolicyBPFMaps("test-pod-id", ingressRules, nil)
+		assert.NoError(t, err)
+		assert.Equal(t,
+			[]string{"UpdateClusterPolicyEbpfMaps", "UpdatePodStateEbpfMaps", "UpdatePodStateEbpfMaps", "CreatePodStateEbpfEntryIfNotExists"},
+			mock.CallLog)
+		k := ebpf.PodStateKey{PodIdentifier: "test-pod-id", MapKey: ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY}
+		assert.Equal(t, ebpf.POLICIES_APPLIED, mock.IngressCpPodStateByIdentifier[k])
+		assert.Equal(t, ebpf.DEFAULT_ALLOW, mock.EgressCpPodStateByIdentifier[k])
+	})
 }
 
-// Regression test for the asymmetric catch-all bug in cleanupPod (issue #591):
-// after cleaning up one of N Ingress-only NPs selecting a pod, the egress rules
-// written to the bpf client must still contain the 0.0.0.0/0 catch-all so that
-// egress_map stays consistent with pod_state=POLICIES_APPLIED.
-func TestCleanupPod_PreservesCatchAllOnRemainingPolicy(t *testing.T) {
+// Under an ingress-only policy, egress is DEFAULT_ALLOW over an empty map, not POLICIES_APPLIED
+// or a catch-all, so a Baseline egress deny still applies.
+func TestProgramIdentifier_IngressOnlyUsesDefaultAllowForEgress(t *testing.T) {
 	protocolTCP := corev1.ProtocolTCP
 	var port80 int32 = 80
 
 	namespace := "my-namespace"
 	podIdentifier := "deployment1rs@my-namespace"
-	cleanedUpPE := "ingress-1-abcd"
 	remainingPE := "ingress-2-abcd"
 
 	remainingPolicy := policyendpoint.PolicyEndpoint{
@@ -1909,7 +1974,8 @@ func TestCleanupPod_PreservesCatchAllOnRemainingPolicy(t *testing.T) {
 
 	mockClient := mock_client.NewMockClient(ctrl)
 	mockBpf := &ebpf.MockBpfClient{}
-	r := NewPolicyEndpointsReconciler(mockClient, "1.1.1.1", mockBpf, false)
+	r := newTestPolicyEndpointsReconciler(t, mockClient, "1.1.1.1", mockBpf)
+	mockBpf.AllIdentifiersHaveBPFContext = true
 	r.podIdentifierToPolicyEndpointMap.Store(podIdentifier, refsOf(remainingPolicy.Spec.PolicyRef.Name, remainingPE))
 
 	mockClient.EXPECT().Get(gomock.Any(), types.NamespacedName{Name: remainingPE, Namespace: namespace}, gomock.Any(), gomock.Any()).DoAndReturn(
@@ -1924,26 +1990,27 @@ func TestCleanupPod_PreservesCatchAllOnRemainingPolicy(t *testing.T) {
 		PodIP:          "10.1.1.1",
 	}
 
-	_, err := r.cleanupPod(context.Background(), targetPod, cleanedUpPE, true)
+	err := r.programIdentifier(context.Background(), utils.GetPodIdentifier(targetPod.Name, targetPod.Namespace))
 	assert.NoError(t, err)
 
 	catchAll := fwrp.EbpfFirewallRules{IPCidr: "0.0.0.0/0"}
-	assert.Contains(t, mockBpf.LastEgressRules, catchAll)
+	// No catch-all written to the egress map: DEFAULT_ALLOW pod_state lets the
+	// Baseline tier evaluate instead of locking in an ALLOW at the namespace tier.
+	assert.NotContains(t, mockBpf.LastEgressRules, catchAll)
 	assert.NotContains(t, mockBpf.LastIngressRules, catchAll)
 	assert.NotEmpty(t, mockBpf.LastIngressRules)
+	// The egress direction must be DEFAULT_ALLOW, not POLICIES_APPLIED.
+	assert.Equal(t, ebpf.DEFAULT_ALLOW, mockBpf.LastEgressPodState)
+	assert.Equal(t, ebpf.POLICIES_APPLIED, mockBpf.LastIngressPodState)
 }
 
-// Symmetric variant of TestCleanupPod_PreservesCatchAllOnRemainingPolicy:
-// after cleaning up one of N Egress-only NPs selecting a pod, the ingress rules
-// written to the bpf client must contain the 0.0.0.0/0 catch-all so that
-// ingress_map stays consistent with pod_state=POLICIES_APPLIED.
-func TestCleanupPod_EgressOnlyAddsIngressCatchAll(t *testing.T) {
+// Under an egress-only policy, ingress is DEFAULT_ALLOW over an empty map.
+func TestProgramIdentifier_EgressOnlyUsesDefaultAllowForIngress(t *testing.T) {
 	protocolTCP := corev1.ProtocolTCP
 	var port80 int32 = 80
 
 	namespace := "my-namespace"
 	podIdentifier := "deployment1rs@my-namespace"
-	cleanedUpPE := "egress-1-abcd"
 	remainingPE := "egress-2-abcd"
 
 	remainingPolicy := policyendpoint.PolicyEndpoint{
@@ -1965,7 +2032,8 @@ func TestCleanupPod_EgressOnlyAddsIngressCatchAll(t *testing.T) {
 
 	mockClient := mock_client.NewMockClient(ctrl)
 	mockBpf := &ebpf.MockBpfClient{}
-	r := NewPolicyEndpointsReconciler(mockClient, "1.1.1.1", mockBpf, false)
+	r := newTestPolicyEndpointsReconciler(t, mockClient, "1.1.1.1", mockBpf)
+	mockBpf.AllIdentifiersHaveBPFContext = true
 	r.podIdentifierToPolicyEndpointMap.Store(podIdentifier, refsOf(remainingPolicy.Spec.PolicyRef.Name, remainingPE))
 
 	mockClient.EXPECT().Get(gomock.Any(), types.NamespacedName{Name: remainingPE, Namespace: namespace}, gomock.Any(), gomock.Any()).DoAndReturn(
@@ -1980,25 +2048,24 @@ func TestCleanupPod_EgressOnlyAddsIngressCatchAll(t *testing.T) {
 		PodIP:          "10.1.1.1",
 	}
 
-	_, err := r.cleanupPod(context.Background(), targetPod, cleanedUpPE, true)
+	err := r.programIdentifier(context.Background(), utils.GetPodIdentifier(targetPod.Name, targetPod.Namespace))
 	assert.NoError(t, err)
 
 	catchAll := fwrp.EbpfFirewallRules{IPCidr: "0.0.0.0/0"}
-	assert.Contains(t, mockBpf.LastIngressRules, catchAll)
+	assert.NotContains(t, mockBpf.LastIngressRules, catchAll)
 	assert.NotContains(t, mockBpf.LastEgressRules, catchAll)
 	assert.NotEmpty(t, mockBpf.LastEgressRules)
+	assert.Equal(t, ebpf.DEFAULT_ALLOW, mockBpf.LastIngressPodState)
+	assert.Equal(t, ebpf.POLICIES_APPLIED, mockBpf.LastEgressPodState)
 }
 
-// When the remaining PolicyEndpoint has BOTH ingress and egress rules,
-// neither side should get a 0.0.0.0/0 catch-all appended on cleanup —
-// the existing rule sets are non-empty so the dataplane will not drop traffic.
-func TestCleanupPod_BothDirectionsActiveNoCatchAll(t *testing.T) {
+// A policy with rules in both directions gets no catch-all in either.
+func TestProgramIdentifier_BothDirectionsActiveNoCatchAll(t *testing.T) {
 	protocolTCP := corev1.ProtocolTCP
 	var port80 int32 = 80
 
 	namespace := "my-namespace"
 	podIdentifier := "deployment1rs@my-namespace"
-	cleanedUpPE := "ingress-1-abcd"
 	remainingPE := "mixed-2-abcd"
 
 	remainingPolicy := policyendpoint.PolicyEndpoint{
@@ -2026,7 +2093,8 @@ func TestCleanupPod_BothDirectionsActiveNoCatchAll(t *testing.T) {
 
 	mockClient := mock_client.NewMockClient(ctrl)
 	mockBpf := &ebpf.MockBpfClient{}
-	r := NewPolicyEndpointsReconciler(mockClient, "1.1.1.1", mockBpf, false)
+	r := newTestPolicyEndpointsReconciler(t, mockClient, "1.1.1.1", mockBpf)
+	mockBpf.AllIdentifiersHaveBPFContext = true
 	r.podIdentifierToPolicyEndpointMap.Store(podIdentifier, refsOf(remainingPolicy.Spec.PolicyRef.Name, remainingPE))
 
 	mockClient.EXPECT().Get(gomock.Any(), types.NamespacedName{Name: remainingPE, Namespace: namespace}, gomock.Any(), gomock.Any()).DoAndReturn(
@@ -2041,7 +2109,7 @@ func TestCleanupPod_BothDirectionsActiveNoCatchAll(t *testing.T) {
 		PodIP:          "10.1.1.1",
 	}
 
-	_, err := r.cleanupPod(context.Background(), targetPod, cleanedUpPE, true)
+	err := r.programIdentifier(context.Background(), utils.GetPodIdentifier(targetPod.Name, targetPod.Namespace))
 	assert.NoError(t, err)
 
 	catchAll := fwrp.EbpfFirewallRules{IPCidr: "0.0.0.0/0"}
@@ -2052,11 +2120,11 @@ func TestCleanupPod_BothDirectionsActiveNoCatchAll(t *testing.T) {
 }
 
 // When a pod's identifier is absent from podIdentifierToPolicyEndpointMap AND its BPF
-// context is already gone (the pod was deleted, CNI DEL tore down its probes), cleanupPod
+// context is already gone (the pod was deleted, CNI DEL tore down its probes), programming
 // must be a no-op: it must NOT attempt any eBPF map writes (which would fail with
 // "no bpf context registered" and fail the reconcile, delaying policy programming for live
 // pods). Regression test for the high-churn deleted-pod race.
-func TestCleanupPod_PodAlreadyTornDownSkipsWrites(t *testing.T) {
+func TestProgramIdentifier_PodAlreadyTornDownSkipsWrites(t *testing.T) {
 	namespace := "my-namespace"
 
 	ctrl := gomock.NewController(t)
@@ -2069,16 +2137,17 @@ func TestCleanupPod_PodAlreadyTornDownSkipsWrites(t *testing.T) {
 	mockBpf := &ebpf.MockBpfClient{
 		PodIdentifiersWithoutBPFContext: map[string]bool{podIdentifier: true},
 	}
-	r := NewPolicyEndpointsReconciler(mockClient, "1.1.1.1", mockBpf, false)
+	r := newTestPolicyEndpointsReconciler(t, mockClient, "1.1.1.1", mockBpf)
+	mockBpf.AllIdentifiersHaveBPFContext = true
 
 	// Note: podIdentifierToPolicyEndpointMap intentionally has NO entry for this pod
-	// (stale pruning already removed it before cleanupPod runs).
+	// (stale pruning already removed it before programming runs).
 	targetPod := npatypes.Pod{
 		NamespacedName: types.NamespacedName{Name: "task-uuid1-abcd", Namespace: namespace},
 		PodIP:          "10.3.3.3",
 	}
 
-	_, err := r.cleanupPod(context.Background(), targetPod, "some-pe-abcd", true)
+	err := r.programIdentifier(context.Background(), utils.GetPodIdentifier(targetPod.Name, targetPod.Namespace))
 	assert.NoError(t, err)
 
 	// No eBPF map writes should have been attempted.
@@ -2088,18 +2157,17 @@ func TestCleanupPod_PodAlreadyTornDownSkipsWrites(t *testing.T) {
 
 // When a pod's identifier is absent from podIdentifierToPolicyEndpointMap but its BPF
 // context is still registered (the pod is alive and was merely deselected from its last
-// policy), cleanupPod must restore the baseline pod_state via eBPF map writes.
-func TestCleanupPod_DeselectedLivePodRestoresBaseline(t *testing.T) {
+// policy), programming must restore the baseline pod_state via eBPF map writes.
+func TestProgramIdentifier_DeselectedLivePodRestoresBaseline(t *testing.T) {
 	namespace := "my-namespace"
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
 	mockClient := mock_client.NewMockClient(ctrl)
-	// A default mock (empty PodIdentifiersWithoutBPFContext) reports HasBPFContext=true,
-	// simulating a live pod whose probes are still attached.
 	mockBpf := &ebpf.MockBpfClient{}
-	r := NewPolicyEndpointsReconciler(mockClient, "1.1.1.1", mockBpf, false)
+	r := newTestPolicyEndpointsReconciler(t, mockClient, "1.1.1.1", mockBpf)
+	mockBpf.AllIdentifiersHaveBPFContext = true
 
 	// No entry in podIdentifierToPolicyEndpointMap -> no policy tracks this pod anymore,
 	// but the pod is still alive (context registered) so baseline must be restored.
@@ -2108,19 +2176,21 @@ func TestCleanupPod_DeselectedLivePodRestoresBaseline(t *testing.T) {
 		PodIP:          "10.1.1.1",
 	}
 
-	_, err := r.cleanupPod(context.Background(), targetPod, "some-pe-abcd", true)
+	err := r.programIdentifier(context.Background(), utils.GetPodIdentifier(targetPod.Name, targetPod.Namespace))
 	assert.NoError(t, err)
 
 	// Baseline restore writes the maps (updateeBPFMaps -> UpdateEbpfMaps + UpdatePodStateEbpfMaps).
 	assert.Contains(t, mockBpf.CallLog, "UpdateEbpfMaps")
 	assert.Contains(t, mockBpf.CallLog, "UpdatePodStateEbpfMaps")
-	assert.Equal(t, DEFAULT_ALLOW, mockBpf.LastPodState, "standard mode must restore DEFAULT_ALLOW")
+	k := ebpf.PodStateKey{PodIdentifier: utils.GetPodIdentifier(targetPod.Name, targetPod.Namespace), MapKey: ebpf.POD_STATE_MAP_KEY}
+	assert.Equal(t, []int{DEFAULT_ALLOW, DEFAULT_ALLOW},
+		[]int{mockBpf.IngressPodStateByIdentifier[k], mockBpf.EgressPodStateByIdentifier[k]}, "standard mode must restore DEFAULT_ALLOW")
 }
 
 // Same deselected-live-pod path as above, but in strict mode the baseline is DEFAULT_DENY, not
 // DEFAULT_ALLOW. Restoring the wrong baseline would silently flip a strict-mode pod from
 // isolated to wide open, so the mode-dependent branch is covered on its own.
-func TestCleanupPod_DeselectedLivePodRestoresStrictModeBaseline(t *testing.T) {
+func TestProgramIdentifier_DeselectedLivePodRestoresStrictModeBaseline(t *testing.T) {
 	namespace := "my-namespace"
 
 	ctrl := gomock.NewController(t)
@@ -2128,7 +2198,8 @@ func TestCleanupPod_DeselectedLivePodRestoresStrictModeBaseline(t *testing.T) {
 
 	mockClient := mock_client.NewMockClient(ctrl)
 	mockBpf := &ebpf.MockBpfClient{NetworkPolicyMode: string(utils.Strict)}
-	r := NewPolicyEndpointsReconciler(mockClient, "1.1.1.1", mockBpf, false)
+	r := newTestPolicyEndpointsReconciler(t, mockClient, "1.1.1.1", mockBpf)
+	mockBpf.AllIdentifiersHaveBPFContext = true
 
 	// No entry in podIdentifierToPolicyEndpointMap, context still registered -> restore runs.
 	targetPod := npatypes.Pod{
@@ -2136,38 +2207,39 @@ func TestCleanupPod_DeselectedLivePodRestoresStrictModeBaseline(t *testing.T) {
 		PodIP:          "10.1.1.1",
 	}
 
-	_, err := r.cleanupPod(context.Background(), targetPod, "some-pe-abcd", true)
+	err := r.programIdentifier(context.Background(), utils.GetPodIdentifier(targetPod.Name, targetPod.Namespace))
 	assert.NoError(t, err)
 
 	assert.Contains(t, mockBpf.CallLog, "UpdatePodStateEbpfMaps")
-	assert.Equal(t, DEFAULT_DENY, mockBpf.LastPodState, "strict mode must restore DEFAULT_DENY")
+	k := ebpf.PodStateKey{PodIdentifier: utils.GetPodIdentifier(targetPod.Name, targetPod.Namespace), MapKey: ebpf.POD_STATE_MAP_KEY}
+	assert.Equal(t, []int{DEFAULT_DENY, DEFAULT_DENY},
+		[]int{mockBpf.IngressPodStateByIdentifier[k], mockBpf.EgressPodStateByIdentifier[k]}, "strict mode must restore DEFAULT_DENY")
 }
 
-// A failed baseline restore is surfaced so the reconcile requeues. The caller commits
-// policyEndpointSelectorMap / networkPolicyToPodIdentifierMap only after cleanup succeeds, so
-// returning the error keeps those maps at their previous values and the requeued reconcile
-// derives this pod again and retries. Swallowing it would leave a deselected live pod enforcing
-// a policy that no longer selects it, with no later reconcile to correct it.
-func TestCleanupPod_BaselineRestoreFailureRequeues(t *testing.T) {
+// A failed baseline restore is surfaced so the identifier is retried. Swallowing it would leave
+// a deselected live pod enforcing a policy that no longer selects it, with nothing queued to
+// correct it.
+func TestProgramIdentifier_BaselineRestoreFailureRequeues(t *testing.T) {
 	namespace := "my-namespace"
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
 	mockClient := mock_client.NewMockClient(ctrl)
-	// Context registered (mock default), so the restore is attempted - but the map write fails.
+	// Context registered, so the restore is attempted - but the map write fails.
 	mockBpf := &ebpf.MockBpfClient{
 		UpdateEbpfMapsErr: errors.New("map update failed"),
 	}
-	r := NewPolicyEndpointsReconciler(mockClient, "1.1.1.1", mockBpf, false)
+	r := newTestPolicyEndpointsReconciler(t, mockClient, "1.1.1.1", mockBpf)
+	mockBpf.AllIdentifiersHaveBPFContext = true
 
 	targetPod := npatypes.Pod{
 		NamespacedName: types.NamespacedName{Name: "deployment1rs-1", Namespace: namespace},
 		PodIP:          "10.1.1.1",
 	}
 
-	_, err := r.cleanupPod(context.Background(), targetPod, "some-pe-abcd", true)
-	assert.Error(t, err, "a failed baseline restore must requeue so the restore is retried")
+	err := r.programIdentifier(context.Background(), utils.GetPodIdentifier(targetPod.Name, targetPod.Namespace))
+	assert.Error(t, err, "a failed baseline restore must be returned so the restore is retried")
 
 	// The restore was genuinely attempted - this is not the already-torn-down skip path.
 	assert.Contains(t, mockBpf.CallLog, "UpdateEbpfMaps")
@@ -2219,7 +2291,7 @@ func TestPolicyEndpointReconcile_IgnoresPodsOutsideItsNamespace(t *testing.T) {
 			defer ctrl.Finish()
 			mockClient := mock_client.NewMockClient(ctrl)
 			mockBpf := &ebpf.MockBpfClient{}
-			r := NewPolicyEndpointsReconciler(mockClient, nodeIP, mockBpf, false)
+			r := newTestPolicyEndpointsReconciler(t, mockClient, nodeIP, mockBpf)
 
 			otherExists := true
 			byKey := func(key types.NamespacedName) (policyendpoint.PolicyEndpoint, bool) {
@@ -2257,7 +2329,7 @@ func TestPolicyEndpointReconcile_IgnoresPodsOutsideItsNamespace(t *testing.T) {
 			).AnyTimes()
 
 			reconcile := func(pe policyendpoint.PolicyEndpoint) {
-				_, err := r.Reconcile(context.Background(), peRequestOf(&pe))
+				err := r.reconcileAndProgram(context.Background(), peRequestOf(&pe))
 				assert.NoError(t, err)
 			}
 			wantOwnRules := []fwrp.EbpfFirewallRules{{IPCidr: ownRule}}

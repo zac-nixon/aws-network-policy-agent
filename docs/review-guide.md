@@ -507,7 +507,6 @@ The only shared header is `pkg/ebpf/c/ct_deny.h`, included by both ingress progr
 | Event decode and log text | `pkg/ebpf/events/events.go:220-277` | same | Both formats. The two Flow Info formats already differ in punctuation (`events.go:241` vs `270`); keep a change from widening that |
 | CLI | `pkg/clihelper/show.go:155-314`, `cmd/cli/` | `show.go:317-442`, `cmd/cliv6/` | v6 is a subset today |
 | Rule processing | `pkg/fwruleprocessor/fw_rule_processor.go`, `cidr_trie.go:12-42` | same | `hostMask`, `shouldSkipRule`, v4-mapped v6 |
-| Catch-all entry | `controllers/policyendpoints_controller.go:803-815` (`0.0.0.0/0`) | `::/0` | Only the PE reconciler takes `enableIPv6` |
 | Conversion helpers | `pkg/utils/utils.go:516-532` | `utils.go:534-542`, `585-603`, `628-640` | `ConvTrieV6ToByte` hard-codes `*[20]byte` |
 | Build and image | `Makefile:124-125`, `147-174`, `Dockerfile:53-62` | same | Both CLIs, all eight `.o` files (six tc, two events) |
 | Integration tests | `--ip-family` (`test/framework/options.go:36`) | `curl -6` in `ValidateConnection` (`test/framework/resources/k8s/pod/resource.go:245`) | Per-family targets and host masks |
@@ -751,6 +750,8 @@ Blocking when: a failure that leaves rules, pod state or an attach wrong is logg
 - `reconcilePolicyEndpoint` records derive and configure failures per identifier, then returns the join: `policyendpoints_controller.go:333-337`, `354-360`, `372`.
 - `cleanUpPolicyEndpoint` does the same: `:252`, `:261`. The CPE reconciler: `clusterpolicyendpoints_controller.go:222-237`.
 - `attachProbesForIdentifier` records each pod's attach failure and continues: `controllers/shared.go:54-77`.
+
+With the two-stage reconcile ([#838](https://github.com/aws/aws-network-policy-agent/pull/838)), `programIdentifierMaps`, in both policy controllers, joins an identifier's attach and map-write failures and returns them, so the programming queue retries the identifier.
 
 **Cites.** NPA 4bf96cf: `pkg/config/runtime_config.go:35` (`SyncPeriod`, no reader in `main.go`, `pkg/` or `controllers/`), `runtime_config.go:66-72` (`BuildRuntimeOptions`). controller-runtime v0.25.2: `pkg/internal/controller/controller.go:485-497` (rate-limited requeue on error; `TerminalError` is only counted), `:554-556` (`AddRateLimited`), `pkg/cache/cache.go:45` (`defaultSyncPeriod = 10 * time.Hour`), `:457`.
 
